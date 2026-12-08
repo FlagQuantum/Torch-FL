@@ -1859,6 +1859,22 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op == "scalar_tensor":
+            infer = (
+                "#if defined(USE_MACA)\n"
+                "  // The MetaX FlagGems backend does not lower complex pointers.\n"
+                "  // Preserve the scalar factory on device by composing allocation and fill.\n"
+                "  if (dtype && (*dtype == at::kComplexFloat || *dtype == at::kComplexDouble)) {\n"
+                "    auto result = at::empty({}, at::TensorOptions()\n"
+                "        .dtype(*dtype)\n"
+                "        .layout(layout.value_or(at::kStrided))\n"
+                "        .device(TypedSourceFactoryDevice(device))\n"
+                "        .pinned_memory(pin_memory.value_or(false)));\n"
+                "    result.fill_(s);\n"
+                "    return result;\n"
+                "  }\n"
+                "#endif\n"
+            )
         call = (
             f'CallPythonOp_Factory("{gems_func}", '
             f"{pos_init}, {dtype_expr}, {device_expr})"

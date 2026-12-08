@@ -4400,6 +4400,19 @@ at::Tensor RsubTensorKernelPython(const at::Tensor & self, const at::Tensor & ot
 
 static TypedSourceSlot ScalarTensorFnSource("aten::scalar_tensor", "flag_gems.scalar_tensor", "1aa8bd7952fa7dd7bb94a03e0302b6b9358fa01d9ccc955511b619d25689ff48", "{\"abi\": \"1aa8bd7952fa7dd7bb94a03e0302b6b9358fa01d9ccc955511b619d25689ff48\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.scalar_tensor\", \"op\": \"aten::scalar_tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ScalarTensorKernelPython(const at::Scalar & s, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+#if defined(USE_MACA)
+  // The MetaX FlagGems backend does not lower complex pointers.
+  // Preserve the scalar factory on device by composing allocation and fill.
+  if (dtype && (*dtype == at::kComplexFloat || *dtype == at::kComplexDouble)) {
+    auto result = at::empty({}, at::TensorOptions()
+        .dtype(*dtype)
+        .layout(layout.value_or(at::kStrided))
+        .device(TypedSourceFactoryDevice(device))
+        .pinned_memory(pin_memory.value_or(false)));
+    result.fill_(s);
+    return result;
+  }
+#endif
   auto result = ([&]() { if (!ScalarTensorFnSource.Available()) return CallPythonOp_Factory("flag_gems.scalar_tensor", {s}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return ScalarTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.scalar_tensor", {s}, dtype, device); }, static_cast<const at::Scalar&>(s), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;

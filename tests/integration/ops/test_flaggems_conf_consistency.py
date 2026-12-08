@@ -132,6 +132,31 @@ def _codegen_op_set(name: str) -> set[str]:
     return _module_op_set(_CODEGEN, name)
 
 
+def _scalar_tensor_metax_factory_fragment() -> str:
+    """Read the MetaX complex scalar factory emitted by ``codegen_ops.py``."""
+    module = ast.parse(_read(_CODEGEN))
+    for node in ast.walk(module):
+        if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+            continue
+        comparison = node.test
+        if (
+            len(comparison.comparators) == 1
+            and isinstance(comparison.left, ast.Name)
+            and comparison.left.id == "op"
+            and isinstance(comparison.comparators[0], ast.Constant)
+            and comparison.comparators[0].value == "scalar_tensor"
+        ):
+            for statement in node.body:
+                if isinstance(statement, ast.Assign) and any(
+                    isinstance(target, ast.Name) and target.id == "infer"
+                    for target in statement.targets
+                ):
+                    fragment = ast.literal_eval(statement.value)
+                    assert isinstance(fragment, str)
+                    return fragment
+    raise AssertionError("MetaX scalar_tensor inference fragment is missing")
+
+
 def _override_only_ops() -> set[str]:
     """Ops with generated Python kernels retained only for explicit overrides.
 
@@ -257,6 +282,21 @@ class TestFlagGemsConfConsistency:
             "conf routes these ops to flagos_python but register.inc has no "
             f"m.impl/dispatcher for them: {unmapped}"
         )
+
+    @pytest.mark.anyplatform
+    def test_metax_complex_scalar_tensor_factory_matches_codegen(self):
+        """MetaX wraps complex scalar factories instead of passing complex pointers."""
+        fragment = _scalar_tensor_metax_factory_fragment()
+        generated = _read(_KERNELS_CC)
+        kernel = generated.split("at::Tensor ScalarTensorKernelPython", 1)[1].split(
+            "\n}", 1
+        )[0]
+
+        assert "#if defined(USE_MACA)" in fragment
+        assert "at::kComplexFloat" in fragment
+        assert "at::kComplexDouble" in fragment
+        assert "result.fill_(s)" in fragment
+        assert fragment in kernel
 
     @pytest.mark.anyplatform
     def test_conf_ops_have_flagos_python_kernels(self):
