@@ -32,6 +32,12 @@ import pytest
 import torch
 import torch_fl  # noqa: F401
 
+from backend_conf import (
+    _OVERRIDE_UNSERVED,
+    override_is_logged,
+    routed_backend_or_none,
+)
+
 
 DEVICE = "flagos:0"
 
@@ -103,26 +109,17 @@ class TestAbsCorrectness:
         ref = torch.abs(a.cpu())
         torch.testing.assert_close(out.cpu(), ref)
 
-    @pytest.mark.cuda
-    def test_abs_matches_cuda(self):
-        if not torch.cuda.is_available():
-            pytest.skip("CUDA not available")
-        torch.manual_seed(2)
-        a_cuda = torch.randn(64, 64, device="cuda:0")
-        ref = torch.abs(a_cuda)
-        a = a_cuda.to(DEVICE)
-        out = torch.abs(a)
-        torch.testing.assert_close(out.cpu(), ref.cpu(), rtol=1e-5, atol=1e-5)
-
 
 class TestAbsDispatch:
     """Verify dispatch routing for abs op."""
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
+        if not override_is_logged("abs", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_abs_subprocess(
             {
-                "FLAGOS_LOG_DISPATCH": "1",
+                "FLAGOS_LOG": "dispatch",
                 "FLAGOS_OP_abs": "flaggems_python",
             },
             check=False,
@@ -132,21 +129,20 @@ class TestAbsDispatch:
     @pytest.mark.flaggems
     @pytest.mark.main_ops
     def test_dispatch_log_flaggems_runtime(self):
-        """With the FlagGems runtime path on, abs routes to flagos_python."""
-        result = _run_abs_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_USE_FLAGGEMS": "1"}
-        )
-        assert result.returncode == 0, f"Failed:\n{result.stderr}"
-        assert "[flagos dispatch] abs -> flagos_python" in result.stderr
+        """abs dispatches to whatever backend this platform's conf lists.
 
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        result = _run_abs_subprocess(
-            {
-                "FLAGOS_LOG_DISPATCH": "1",
-                "FLAGOS_OP_abs": "cuda",
-            },
-            check=False,
-        )
-        assert "[flagos dispatch] abs -> cuda" in result.stderr
+        FlagGems-first is the generated default, but it is not unconditional:
+        GCU routes abs to its native ``gcu`` kernel because the FlagGems kernel
+        carries a 64-bit type the GCU300 front end rejects for an int64 operand
+        (see NATIVE_TRITON_GAPS["gcu"]). Asserting the conf's own value keeps
+        this test meaningful on every platform rather than pinning it to the one
+        it was written on: kunlunxin lists no accelerated abs at all and hands
+        it to cpu_fallback, where there is no dispatch to assert, so the case
+        skips there instead of raising.
+        """
+        expected = routed_backend_or_none("abs")
+        if expected is None:
+            pytest.skip("abs is routed to 'none' on this platform")
+        result = _run_abs_subprocess({"FLAGOS_LOG": "dispatch"})
+        assert result.returncode == 0, f"Failed:\n{result.stderr}"
+        assert f"[flagos dispatch] abs -> {expected}" in result.stderr

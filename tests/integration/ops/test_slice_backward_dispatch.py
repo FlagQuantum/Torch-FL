@@ -32,6 +32,11 @@ import sys
 import torch
 import torch_fl  # noqa: F401
 
+from backend_conf import (
+    _OVERRIDE_UNSERVED,
+    override_is_logged,
+)
+
 
 DEVICE = "flagos:0"
 
@@ -50,6 +55,9 @@ def _run_subprocess(extra_env: dict, check: bool = True) -> subprocess.Completed
         env=env,
         capture_output=True,
         text=True,
+        # Same-device child; see test_add_dispatch.py for why this needs a
+        # timeout on a one-process-per-device runtime.
+        timeout=60,
     )
 
 
@@ -108,22 +116,16 @@ class TestSliceBackwardDispatch:
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
+        if not override_is_logged("slice_backward", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_subprocess(
             {
-                "FLAGOS_LOG_DISPATCH": "1",
+                "FLAGOS_LOG": "dispatch",
                 "FLAGOS_OP_slice_backward": "flaggems_python",
             },
             check=False,
         )
         assert "[flagos dispatch] slice_backward -> flagos_python" in result.stderr
-
-    @pytest.mark.cuda
-    def test_dispatch_log_cuda_override(self):
-        result = _run_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_slice_backward": "cuda"}
-        )
-        assert result.returncode == 0
-        assert "[flagos dispatch] slice_backward -> cuda" in result.stderr
 
 
 class TestSliceBackwardAscendDispatch:

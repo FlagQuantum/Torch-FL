@@ -12,156 +12,312 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
+import importlib.machinery
+import importlib.util
+import sys
+from pathlib import Path
 
 import pytest
 
+from tests.integration.skip_policy import add_platform_skip
 
-def _detect_platform() -> str:
-    """Infer the active hardware/backend platform.
+_INTEGRATION_DIR = str(Path(__file__).resolve().parents[1])
+if _INTEGRATION_DIR not in sys.path:
+    sys.path.insert(0, _INTEGRATION_DIR)
 
-    ACCELERATOR is a *build*-time variable, so it is usually absent when running
-    the tests against an installed wheel. The lib/flagos_platform marker that
-    native-kernel builds write is authoritative in that case, and the resolved
-    FLAGOS_BACKEND_CONFIG name is the last resort.
+
+def _platform_path() -> Path:
+    """Locate torch_fl/_platform.py without importing the package.
+
+    From wherever torch_fl resolves: the installed wheel in CI's wheel-only test
+    workspace (which has no source tree), or the repo copy in a source checkout.
+    A unit-test stub torch_fl carries no _platform.py, so fall back to this
+    file's repo copy.
     """
-    accelerator = os.environ.get("ACCELERATOR", "").lower()
-    if accelerator == "ascend":
-        return "ascend"
-    if accelerator in ("metax", "maca"):
-        return "metax"
-    if accelerator == "musa":
-        return "musa"
+    spec = importlib.util.find_spec("torch_fl")
+    if spec is not None and spec.origin:
+        candidate = Path(spec.origin).resolve().parent / "_platform.py"
+        if candidate.is_file():
+            return candidate
+    return Path(__file__).resolve().parents[3] / "torch_fl" / "_platform.py"
 
-    try:
-        import torch_fl
 
-        marker = os.path.join(
-            os.path.dirname(torch_fl.__file__), "lib", "flagos_platform"
-        )
-        with open(marker) as f:
-            platform = f.read().strip().lower()
-        if platform:
-            return platform
-    except (ImportError, OSError):
-        pass
+def _load_platform():
+    """Load torch_fl/_platform.py by path.
 
-    backend_cfg = os.environ.get("FLAGOS_BACKEND_CONFIG", "").lower()
-    if "ascend" in backend_cfg:
-        return "ascend"
-    if "metax" in backend_cfg:
-        return "metax"
-    if "musa" in backend_cfg:
-        return "musa"
-    return "default"
+    The one platform detector, shared with the package and
+    tests/integration/platform_support.py. Loaded by path because importing
+    torch_fl executes torch_fl/__init__.py, whose device-claiming side effects
+    must not run while the integration conftest is being loaded.
+    """
+    loader = importlib.machinery.SourceFileLoader(
+        "torch_fl._platform_under_test", str(_platform_path())
+    )
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+_platform = _load_platform()
 
 
 # Markers to skip per platform (tests for other backends are not compiled/available).
+#
+# Every non-MPS row carries `mps`. The migrated Apple files (tests/integration/
+# ops/test_mps_*.py) keep a module-level `pytest.mark.mps` and mark the cases
+# that are portable contract checks `anyplatform`, so a lane that selects the
+# shared cohort collects them and relies on this gate to skip them off Metal.
 _PLATFORM_SKIP_MARKERS: dict[str, tuple[str, ...]] = {
-    "metax": ("cuda", "ascend", "musa"),
-    "ascend": ("cuda", "metax", "musa"),
-    # MUSA builds compile no CUDA boxing kernels (no cudart on the platform), so
-    # `-> cuda` routing assertions cannot hold; nor is FlagGems built.
-    "musa": ("cuda", "metax", "ascend", "flaggems_python"),
-    # GCU has no CUDA boxing runtime, but it does compile the FlagGems Python
-    # dispatcher alongside topsaten and selects between them per overload.
-    "gcu": ("cuda", "metax", "ascend", "musa"),
-    "default": ("metax", "ascend", "musa"),
+    "metax": ("ascend", "musa", "dcu", "mps"),
+    "ascend": ("metax", "musa", "dcu", "mps"),
+    "musa": ("metax", "ascend", "dcu", "mps", "flaggems_python"),
+    "gcu": ("metax", "ascend", "musa", "dcu", "mps"),
+    "ppu": ("metax", "ascend", "musa", "dcu", "mps"),
+    "cuda": ("metax", "ascend", "musa", "dcu", "mps"),
+    "dcu": ("metax", "ascend", "musa", "gcu", "mps"),
+    "kunlunxin": ("metax", "ascend", "musa", "dcu", "gcu", "mps"),
+    "mps": ("metax", "ascend", "musa", "dcu", "gcu", "ppu"),
+    # `flaggems`/`flaggems_python` are deliberately NOT skipped: this platform
+    # does build the FlagGems Python path, so those tests are real coverage. They
+    # still fail on a TsingMicro host for an unrelated reason -- the TX runtime
+    # allows one process per device, and the tests that spawn a subprocess leave
+    # it on the device the parent already holds, so the child blocks until the
+    # test's 60 s subprocess timeout. Skipping them would hide that.
+    "tsingmicro": ("metax", "ascend", "musa", "dcu", "gcu", "mps", "ppu"),
+    "iluvatar": ("metax", "ascend", "musa", "dcu", "gcu", "mps", "ppu"),
 }
 
 
 def _flaggems_cpp_enabled() -> bool:
-    """True when the FlagGems C++ runtime path is switched on (FLAGOS_USE_FLAGGEMS_CPP=1).
+    """True when this wheel has the FlagGems C++ runtime compiled in.
 
-    Tests marked ``flaggems_cpp`` require a wheel built with FLAGGEMS_KERNEL=ON
-    (liboperators.so linked in) and FLAGOS_USE_FLAGGEMS_CPP=1 at runtime; they
-    are skipped when the env var is off (default).
+    Read from the build record (setup.py writes ``KERNELS`` into
+    ``torch_fl/_build_config.py``), not from an environment variable. It used to
+    be ``FLAGOS_USE_FLAGGEMS_CPP``, which had to be exported by hand and kept in
+    step with the ``FLAGOS_BUILD_FLAGGEMS_CPP`` build switch; the record cannot disagree with
+    the wheel it is inside, so tests marked ``flaggems_cpp`` are now collected
+    exactly when the feature exists.
     """
-    return os.environ.get("FLAGOS_USE_FLAGGEMS_CPP", "0").lower() not in (
-        "0",
-        "",
-        "off",
-        "false",
+    from torch_fl import _env
+
+    return "flaggems_cpp" in _env.build_kernels()
+
+
+def _host_compiler_enabled() -> bool:
+    """The experimental compiler targets NVIDIA's CPU-Torch FlagGems build."""
+    import torch
+    from torch_fl import _env
+
+    kernels = _env.build_kernels()
+    return (
+        torch.__version__.split("+")[0] == "2.10.0"
+        and torch.version.cuda is None
+        and "flaggems" in kernels
+        and "boxing" not in kernels
     )
 
 
-def _flaggems_enabled() -> bool:
-    """True when the FlagGems runtime path is switched on (FLAGOS_USE_FLAGGEMS=1).
+def _native_source_host_enabled() -> bool:
+    from torch_fl import _build_config
 
-    FlagGems and the vendor kernels are BOTH compiled into every wheel; which one
-    an op runs on is chosen at runtime by this env var (see torch_fl.__init__
-    ._select_backend_config -> backends_flaggems.conf). Tests marked ``flaggems``
-    assert a ``-> flagos_python`` (or vendor-fallback) routing that only holds
-    when the switch is on, so they are skipped otherwise.
-    """
-    return os.environ.get("FLAGOS_USE_FLAGGEMS", "0").lower() not in (
-        "0",
-        "",
-        "off",
-        "false",
-    )
+    return bool(getattr(_build_config, "NATIVE_HOSTS", False))
+
+
+def _native_vendor_precision_enabled() -> bool:
+    from torch_fl import _build_config
+
+    return bool(getattr(_build_config, "NATIVE_VENDOR", False))
 
 
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
-    platform = _detect_platform()
-    markers_to_skip = list(_PLATFORM_SKIP_MARKERS.get(platform, ()))
-    # In MetaX boxing mode the hand-written mxcc backend is NOT compiled: ops run
-    # through the CUDA boxing kernels (and optionally the FlagGems Python path).
-    # Tests asserting a `-> metax` dispatch (mark.metax) cannot pass, so skip them.
-    if platform == "metax" and os.environ.get("FLAGOS_METAX_BOXING", "0") == "1":
-        markers_to_skip.append("metax")
-    flaggems_on = _flaggems_enabled()
+    platform = _platform.detect_platform()
+    markers_to_skip = _PLATFORM_SKIP_MARKERS.get(platform, ())
+    if platform != "gcu" and "gcu" not in markers_to_skip:
+        markers_to_skip += ("gcu",)
     flaggems_cpp_on = _flaggems_cpp_enabled()
     for item in items:
-        # The FlagGems C++ path requires a FLAGGEMS_KERNEL=ON wheel and runtime env.
+        # Legacy @metax cases assert the unbuilt handwritten mxcc operator
+        # backend. Native-source-host cases instead exercise published FlagGems
+        # kernels on the MetaX runtime and must reach their build-record gate.
+        if (
+            platform == "metax"
+            and item.get_closest_marker("metax")
+            and not item.get_closest_marker("native_source_host")
+        ):
+            add_platform_skip(
+                item,
+                gate="backend_marker",
+                detail="handwritten MetaX operator backend is not built",
+                reason="requires handwritten MetaX operator backend",
+            )
+            continue
+        if item.get_closest_marker("enflame_native_host"):
+            if platform != "gcu" or not _native_source_host_enabled():
+                add_platform_skip(
+                    item,
+                    gate="platform_support" if platform != "gcu" else "build_record",
+                    detail="requires an Enflame wheel with precompiled native hosts",
+                    reason="Enflame native-host contract",
+                )
+                continue
+        if (
+            item.get_closest_marker("nvidia")
+            or item.get_closest_marker("host_compiler")
+            or item.get_closest_marker("native_vendor_precision")
+        ) and platform != "cuda":
+            add_platform_skip(
+                item,
+                gate="platform_support",
+                detail="case requires the NVIDIA runtime",
+                reason="NVIDIA runtime contract",
+            )
+            continue
+        if item.get_closest_marker("native_source_host") and platform not in {
+            "cuda",
+            "dcu",
+            "metax",
+            "ascend",
+        }:
+            add_platform_skip(
+                item,
+                gate="platform_support",
+                detail="case requires an admitted native-host backend",
+                reason="native-host backend contract",
+            )
+            continue
+        if (
+            item.get_closest_marker("native_source_host")
+            and not _native_source_host_enabled()
+        ):
+            add_platform_skip(
+                item,
+                gate="build_record",
+                detail="source hosts require FLAGOS_BUILD_NATIVE_HOST",
+                reason="precompiled source host build contract",
+            )
+            continue
+        if (
+            item.get_closest_marker("native_vendor_precision")
+            and not _native_vendor_precision_enabled()
+        ):
+            add_platform_skip(
+                item,
+                gate="build_record",
+                detail="wheel has no published native vendor precision module",
+                reason="native vendor precision build contract",
+            )
+            continue
+        if item.get_closest_marker("host_compiler") and not _host_compiler_enabled():
+            add_platform_skip(
+                item,
+                gate="build_record",
+                detail="host compiler requires CPU Torch 2.10.0 and FlagGems",
+                reason="native host compiler build contract",
+            )
+            continue
+        if minimum := item.get_closest_marker("min_devices"):
+            import torch_fl
+
+            required = minimum.args[0]
+            if torch_fl.flagos.device_count() < required:
+                add_platform_skip(
+                    item,
+                    gate="device_count",
+                    detail=f"case requires {required} visible devices",
+                    reason=f"requires {required} visible devices",
+                )
+                continue
+        if item.get_closest_marker("cpython_dict_watchers") and not (
+            sys.implementation.name == "cpython" and sys.version_info >= (3, 12)
+        ):
+            add_platform_skip(
+                item,
+                gate="platform_support",
+                detail="dictionary watchers require CPython 3.12 or newer",
+                reason="CPython dictionary watcher runtime contract",
+            )
+            continue
+        if item.get_closest_marker("soft_lowp") and platform not in ("dcu", "metax"):
+            add_platform_skip(
+                item,
+                gate="platform_support",
+                detail="software lowp matrix path requires DCU or MetaX",
+                reason="software low-precision matrix path requires DCU or MetaX",
+            )
+            continue
+        # The FlagGems C++ path requires a wheel built with the flaggems_cpp
+        # kernel set linked in (liboperators.so).
         if item.get_closest_marker("flaggems_cpp") and not flaggems_cpp_on:
-            item.add_marker(
-                pytest.mark.skip(
-                    reason=(
-                        "FlagGems C++ path is off "
-                        "(set FLAGOS_USE_FLAGGEMS_CPP=1 with a FLAGGEMS_KERNEL=ON wheel)"
-                    )
-                )
+            add_platform_skip(
+                item,
+                gate="build_record",
+                detail="flaggems_cpp kernel set is absent from the build record",
+                reason=(
+                    "FlagGems C++ kernels are not compiled into this wheel "
+                    "(rebuild with FLAGOS_BUILD_FLAGGEMS_CPP=ON)"
+                ),
             )
             continue
-        # The flaggems runtime path is a runtime switch, not a build/platform gate:
-        # skip its tests only when the switch is off, on any platform.
-        if item.get_closest_marker("flaggems") and not flaggems_on:
-            item.add_marker(
-                pytest.mark.skip(
-                    reason="FlagGems runtime path is off (set FLAGOS_USE_FLAGGEMS=1)"
-                )
-            )
-            continue
+        # NOTE: there is deliberately no gate on the plain `flaggems` mark.
+        # Routing is stated per op in the single backends_<platform>.conf
+        # (FlagGems first, vendor fallback, CPU fallback), so a flaggems-marked
+        # test asserts the conf's decision wherever it is collected -- the
+        # retired FLAGOS_USE_FLAGGEMS switch no longer exists to gate it.
+        # Manifests keep the vendor/FlagGems group split with `-m "... and not
+        # flaggems"` on the vendor side.
         for marker_name in markers_to_skip:
             if item.get_closest_marker(marker_name):
-                item.add_marker(
-                    pytest.mark.skip(
-                        reason=(
-                            f"Skipped on {platform} runtime: "
-                            f"requires @{marker_name} backend"
-                        )
-                    )
+                add_platform_skip(
+                    item,
+                    gate="backend_marker",
+                    detail=f"runtime is {platform}; case requires @{marker_name}",
+                    reason=(
+                        f"Skipped on {platform} runtime: "
+                        f"requires @{marker_name} backend"
+                    ),
                 )
                 break
 
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "anyplatform: runs on any platform")
-    config.addinivalue_line("markers", "cuda: requires CUDA platform")
-    config.addinivalue_line("markers", "metax: requires MetaX platform")
-    config.addinivalue_line("markers", "ascend: requires Ascend platform")
-    config.addinivalue_line("markers", "musa: requires Moore Threads MUSA platform")
+    config.addinivalue_line("markers", "nvidia: requires the NVIDIA runtime")
     config.addinivalue_line(
-        "markers",
-        "flaggems: requires the FlagGems runtime path on (FLAGOS_USE_FLAGGEMS=1)",
+        "markers", "enflame_native_host: requires Enflame native hosts"
+    )
+    config.addinivalue_line(
+        "markers", "host_compiler: requires the experimental native host compiler build"
+    )
+    config.addinivalue_line(
+        "markers", "native_source_host: requires precompiled FlagGems source hosts"
     )
     config.addinivalue_line(
         "markers",
-        "flaggems_cpp: requires torch_fl built with FLAGGEMS_KERNEL=ON and "
-        "FLAGOS_USE_FLAGGEMS_CPP=1 at runtime",
+        "native_vendor_precision: requires the published vendor precision cohort",
+    )
+    config.addinivalue_line("markers", "min_devices(count): minimum visible devices")
+    config.addinivalue_line(
+        "markers", "cpython_dict_watchers: requires CPython 3.12 dictionary watchers"
+    )
+    config.addinivalue_line("markers", "metax: requires MetaX platform")
+    config.addinivalue_line("markers", "ascend: requires Ascend platform")
+    config.addinivalue_line("markers", "musa: requires Moore Threads MUSA platform")
+    config.addinivalue_line("markers", "dcu: requires Hygon DCU platform")
+    config.addinivalue_line("markers", "mps: requires Apple Silicon (Metal) platform")
+    config.addinivalue_line(
+        "markers", "soft_lowp: requires the DCU or MetaX software lowp path"
+    )
+    config.addinivalue_line(
+        "markers",
+        "flaggems: asserts the FlagGems route from backends_<platform>.conf "
+        "(FlagGems-first routing is the default; no switch needed)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "flaggems_cpp: requires torch_fl built with FLAGOS_BUILD_FLAGGEMS_CPP=ON",
     )
     config.addinivalue_line(
         "markers", "flaggems_python: requires FlagGems Python wrapper backend"

@@ -51,7 +51,7 @@ Keep commits focused. A single PR should address one feature, bug, or documentat
 If you modify operator schemas, add new operators, or change backend registration:
 
 ```bash
-python scripts/codegen_ops.py
+python scripts/codegen/codegen_ops.py
 ```
 
 For platform-specific kernels, run the appropriate codegen script (see [Testing Guide](docs/development/testing.md#code-generation)).
@@ -71,7 +71,7 @@ pytest tests/integration/ops/test_<operator>.py -v
 pytest tests/integration/ops/ -m <platform> -v
 
 # Model tests (if you changed runtime behavior)
-pytest tests/integration/test_inference.py --model <model-path> -v
+pytest tests/integration/test_qwen3_infer.py --model <model-path> -v
 ```
 
 ### 5. Run Lint and Diff Checks
@@ -97,6 +97,19 @@ Install the pinned ruff version CI uses:
 pip install ruff==0.15.12
 ```
 
+The pin is enforced, not just documented: `pyproject.toml` sets ruff's
+`required-version` to the same number, so a different `ruff` exits immediately
+with `Required version ... does not match the running version ...` instead of
+reporting a tree the gate calls clean. That error is the pin working — install
+the version it names.
+
+## Releasing
+
+A release is a tag: pushing `v2.10.0` builds a wheel on every publishing
+platform and uploads each to its vendor PyPI lane. See the
+[Releasing Guide](docs/development/releasing.md) for what the tag starts, where
+each wheel goes, and what a new platform has to add to be included.
+
 ## Adding an Accelerator Backend
 
 New platform integrations require several components. Use existing backends (CUDA, MetaX, Ascend) as reference implementations.
@@ -104,7 +117,7 @@ New platform integrations require several components. Use existing backends (CUD
 ### Required Components
 
 1. **Runtime compatibility layer**: Device registration, stream/event abstractions, and memory management hooks.
-2. **Operator routing**: Either CUDA boxing kernels (reuse NVIDIA implementations) or native vendor kernels (ACL, mudnn, topsaten, etc.).
+2. **Operator routing** through FlagGems, native vendor kernels, or both. Operators with no route fall back to CPU.
 3. **Backend configuration**: A `backends_<platform>.conf` file mapping operators to backend dispatch targets.
 4. **Platform detection**: Add hardware detection logic to `torch_fl/__init__.py` and `tests/integration/ops/conftest.py`.
 5. **Build integration**: Extend `CMakeLists.txt` to find the vendor SDK and compile platform-specific kernels.
@@ -138,6 +151,13 @@ If you drafted text in another language during development, translate it before 
 - **Validation evidence**: Paste test results, operator correctness checks, or benchmark numbers.
 - **Known limitations**: Document unsupported operators, performance gaps, or environment constraints.
 
+### Hardware Acceptance
+
+Every PR requires a passing `PR hardware parity` check on the final revision.
+Link the run and list the common cases that exercise the fix or feature on all
+ten lanes. See
+[Cross-platform PR acceptance](AGENTS.md#cross-platform-pr-acceptance).
+
 ### Exclude
 
 - **Credentials**: No API keys, tokens, registry passwords, or SSH keys.
@@ -146,22 +166,22 @@ If you drafted text in another language during development, translate it before 
 
 ### Example PR Description
 
-```
+````markdown
 ## Summary
 
-Add operator correctness tests for `torch.nn.functional.gelu` on the MetaX backend.
+Fix `torch.nn.functional.gelu` on MetaX and verify the shared GELU contract.
 
 ## Changes
 
-- `tests/integration/ops/test_gelu.py`: Test GELU forward and backward against PyTorch reference
-- Mark as `@pytest.mark.metax` for MetaX-specific routing assertions
+- Run the shared GELU forward and backward tests on every hardware lane.
+- Add a MetaX-specific routing assertion for the changed backend path.
 
 ## Validation
 
 Hardware: MetaX C550  
 SDK: MACA 2.8.0  
 PyTorch: 2.6.0  
-torch_fl build: `ACCELERATOR=metax METAX_KERNEL=ON`
+torch_fl build: `FLAGOS_ACCELERATOR=metax`
 
 Commands:
 ```bash
@@ -174,14 +194,25 @@ test_gelu_forward PASSED
 test_gelu_backward PASSED
 ```
 
+## Hardware Acceptance
+
+<!-- Link the `PR hardware parity` check for the final revision. -->
+
 ## Known Limitations
 
 None.
-```
+````
 
 ### Review and Iteration
 
 Reviewers may request changes to code style, test coverage, or documentation clarity. Address feedback by pushing new commits to the same branch (no force-push unless requested).
+
+`main` requires two approving reviews. One of them is an automated AI review
+posted on every push; the other must come from a human. The AI review approves
+only clean, small, non-protected changes, so treat a `COMMENT` verdict as
+feedback to address rather than a formality. See
+[docs/development/ai-reviewer.md](docs/development/ai-reviewer.md) for what it
+checks and how it is configured.
 
 ## License
 

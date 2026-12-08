@@ -17,7 +17,8 @@ cat dispatch tests
 
 Verifies that torch.cat:
   - produces correct results on flagos device
-  - C++ wrapper routes to flaggems (default) or cuda (via env override)
+  - C++ wrapper routes to the backend the platform conf lists for cat (the
+    vendor kernel, since FlagGems has no cat kernel) or cuda via env override
   - dispatch log confirms the actual backend used
   - KV cache / normal inference common patterns (append, mask extension, non-contiguous input, etc.)
 
@@ -32,6 +33,13 @@ import sys
 import pytest
 import torch
 import torch_fl  # noqa: F401
+
+from backend_conf import (
+    _OVERRIDE_UNSERVED,
+    override_is_logged,
+    route_is_served,
+    routed_backend_or_none,
+)
 
 
 DEVICE = "flagos:0"
@@ -75,8 +83,8 @@ def _run_cat_subprocess(
     env.update(extra_env)
     code = (
         "import torch_fl, torch; "
-        "a = torch.randn(4,4,device='flagos:0'); "
-        "b = torch.randn(4,4,device='flagos:0'); "
+        "a = torch.randn(4,4,device='flagos:0',dtype=torch.float32); "
+        "b = torch.randn(4,4,device='flagos:0',dtype=torch.float32); "
         "torch.cat([a, b], dim=0)"
     )
     result = subprocess.run(
@@ -151,23 +159,6 @@ class TestCatDispatch:
         assert out.shape == k_states.shape
         torch.testing.assert_close(
             out.cpu().float(), k_states.cpu().float(), rtol=0, atol=0
-        )
-
-    @pytest.mark.cuda
-    def test_cat_matches_cuda_ref(self, cuda_ref):
-        """flagos cat result must match CUDA reference."""
-        if cuda_ref is None:
-            pytest.skip("CUDA not available for reference")
-        a_cuda, b_cuda, ref = cuda_ref
-        a = a_cuda.to(DEVICE)
-        b = b_cuda.to(DEVICE)
-        out = torch.cat([a, b], dim=0)
-        torch.testing.assert_close(
-            out.cpu(),
-            ref.cpu(),
-            rtol=1e-5,
-            atol=1e-5,
-            msg="cat result on flagos differs from CUDA reference",
         )
 
     @pytest.mark.anyplatform
@@ -468,8 +459,10 @@ class TestCatDispatchLog:
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
         """FLAGOS_OP_cat=flaggems_python routes cat to flagos_python backend."""
+        if not override_is_logged("cat", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_cat_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_cat": "flaggems_python"},
+            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_cat": "flaggems_python"},
             check=False,
         )
         assert "[flagos dispatch] cat -> flagos_python" in result.stderr, (
@@ -479,35 +472,22 @@ class TestCatDispatchLog:
     @pytest.mark.flaggems
     @pytest.mark.main_ops
     def test_dispatch_log_flaggems_runtime(self):
-        """With the FlagGems runtime path on, cat falls back to the vendor kernel.
-
-        FlagGems has no Triton kernel for cat, so backends_flaggems.conf keeps it
-        on cuda: this verifies the runtime switch degrades gracefully per-op
-        rather than forcing an unavailable backend.
-        """
-        result = _run_cat_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_USE_FLAGGEMS": "1"}
-        )
-        assert "[flagos dispatch] cat -> cuda" in result.stderr, (
-            f"Expected cuda fallback dispatch log, got:\n{result.stderr}"
-        )
-
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        """FLAGOS_OP_cat=cuda overrides to cuda backend."""
-        result = _run_cat_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_cat": "cuda"},
-        )
-        assert "[flagos dispatch] cat -> cuda" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
+        """cat with FP32 inputs uses the route declared for Float."""
+        expected = routed_backend_or_none("cat", dtype="Float")
+        if expected is None:
+            pytest.skip("cat is routed to 'none' on this platform")
+        if not route_is_served("cat", dtype="Float"):
+            pytest.skip(f"this wheel did not compile the {expected} route for Float")
+        result = _run_cat_subprocess({"FLAGOS_LOG": "dispatch"})
+        assert f"[flagos dispatch] cat -> {expected}" in result.stderr, (
+            f"Expected {expected} dispatch log, got:\n{result.stderr}"
         )
 
     @pytest.mark.ascend
     def test_dispatch_log_ascend_override(self):
         """FLAGOS_OP_cat=ascend overrides to ascend backend."""
         result = _run_cat_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_cat": "ascend"}
+            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_cat": "ascend"}
         )
         assert "[flagos dispatch] cat -> ascend" in result.stderr, (
             f"Expected ascend dispatch log, got:\n{result.stderr}"

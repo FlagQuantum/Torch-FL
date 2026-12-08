@@ -32,6 +32,13 @@ import pytest
 import torch
 import torch_fl  # noqa: F401
 
+from backend_conf import (
+    _OVERRIDE_UNSERVED,
+    override_is_logged,
+    routed_backend,
+    routed_backend_or_none,
+)
+
 
 DEVICE = "flagos:0"
 
@@ -131,23 +138,6 @@ class TestMmDispatch:
         assert ret.data_ptr() == out.data_ptr()
         assert out.shape == (64, 32)
 
-    @pytest.mark.cuda
-    def test_mm_matches_cuda_ref(self, cuda_ref):
-        """flagos mm result must match CUDA reference."""
-        if cuda_ref is None:
-            pytest.skip("CUDA not available for reference")
-        a_cuda, b_cuda, ref = cuda_ref
-        a = a_cuda.to(DEVICE)
-        b = b_cuda.to(DEVICE)
-        out = torch.mm(a, b)
-        torch.testing.assert_close(
-            out.cpu(),
-            ref.cpu(),
-            rtol=1e-3,
-            atol=1e-3,
-            msg="mm result on flagos differs from CUDA reference",
-        )
-
     @pytest.mark.anyplatform
     def test_mm_non_contiguous(self):
         torch.manual_seed(2)
@@ -186,8 +176,10 @@ class TestMmDispatchLog:
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
         """FLAGOS_OP_mm=flaggems_python routes mm to flagos_python backend."""
+        if not override_is_logged("mm", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_mm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_mm": "flaggems_python"},
+            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_mm": "flaggems_python"},
             check=False,
         )
         assert "[flagos dispatch] mm -> flagos_python" in result.stderr, (
@@ -197,30 +189,24 @@ class TestMmDispatchLog:
     @pytest.mark.flaggems
     @pytest.mark.main_ops
     def test_dispatch_log_flaggems_runtime(self):
-        """With the FlagGems runtime path on, mm routes to cuda boxing."""
-        result = _run_mm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_USE_FLAGGEMS": "1"}
-        )
-        assert "[flagos dispatch] mm -> cuda" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
-        )
+        """With the FlagGems runtime path available, mm keeps the route its conf selects.
 
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        """FLAGOS_OP_mm=cuda overrides to cuda backend."""
-        result = _run_mm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_mm": "cuda"}
-        )
-        assert "[flagos dispatch] mm -> cuda" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
+        The test exercises the default FlagGems route on platforms that select
+        it. Platform-specific routing exceptions have their own checks.
+        """
+        if routed_backend_or_none("mm") != "flagos_python":
+            pytest.skip("mm does not route through FlagGems on this platform")
+        result = _run_mm_subprocess({"FLAGOS_LOG": "dispatch"})
+        expected = routed_backend("mm")
+        assert f"[flagos dispatch] mm -> {expected}" in result.stderr, (
+            f"Expected {expected} dispatch log, got:\n{result.stderr}"
         )
 
     @pytest.mark.ascend
     def test_dispatch_log_ascend_override(self):
         """FLAGOS_OP_mm=ascend overrides to ascend backend."""
         result = _run_mm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_mm": "ascend"}
+            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_mm": "ascend"}
         )
         assert "[flagos dispatch] mm -> ascend" in result.stderr, (
             f"Expected ascend dispatch log, got:\n{result.stderr}"
@@ -228,35 +214,31 @@ class TestMmDispatchLog:
 
     @pytest.mark.flaggems
     def test_dispatch_log_mm_out_flaggems_runtime(self):
-        """With the FlagGems runtime path on, mm.out falls back to the vendor kernel.
+        """With the FlagGems runtime path available, mm.out keeps the route its conf selects.
 
-        FlagGems has no Triton kernel for mm.out, so backends_flaggems.conf keeps
-        it on cuda: verifies per-op graceful fallback under the runtime switch.
+        FlagGems has no Triton kernel for mm.out, so the confs that route mm to
+        FlagGems still send mm.out to a vendor kernel, and GCU sends both there.
+        DCU pins both to its cuda boxing kernel for the same reason. What the
+        case pins is that the route survives with the FlagGems runtime path
+        compiled in, so it asserts the conf's own value rather than one
+        platform's backend name.
         """
+        expected = routed_backend_or_none("mm.out")
+        if expected is None:
+            pytest.skip("mm.out is routed to 'none' on this platform")
         result = _run_mm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_USE_FLAGGEMS": "1"},
+            {"FLAGOS_LOG": "dispatch"},
             use_out=True,
         )
-        assert "[flagos dispatch] mm.out -> cuda" in result.stderr, (
-            f"Expected cuda fallback dispatch log, got:\n{result.stderr}"
-        )
-
-    @pytest.mark.cuda
-    def test_dispatch_log_mm_out_cuda_override(self):
-        """FLAGOS_OP_mm__out=cuda overrides mm.out to cuda."""
-        result = _run_mm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_mm__out": "cuda"},
-            use_out=True,
-        )
-        assert "[flagos dispatch] mm.out -> cuda" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
+        assert f"[flagos dispatch] mm.out -> {expected}" in result.stderr, (
+            f"Expected mm.out -> {expected} dispatch log, got:\n{result.stderr}"
         )
 
     @pytest.mark.ascend
     def test_dispatch_log_mm_out_ascend_override(self):
         """FLAGOS_OP_mm__out=ascend overrides mm.out to ascend."""
         result = _run_mm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_mm__out": "ascend"},
+            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_mm__out": "ascend"},
             use_out=True,
         )
         assert "[flagos dispatch] mm.out -> ascend" in result.stderr, (

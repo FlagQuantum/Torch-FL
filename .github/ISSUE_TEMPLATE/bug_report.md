@@ -22,14 +22,14 @@ assignees: ''
 <!-- Include relevant build flags used -->
 ```bash
 # Example:
-ACCELERATOR=cuda FLAGGEMS_KERNEL=1 CUDA_KERNEL=1 pip install -e .
+FLAGOS_ACCELERATOR=cuda FLAGOS_BUILD_FLAGGEMS_CPP=1 pip install -e .
 ```
 
 ## Runtime Configuration
 <!-- Include relevant environment variables -->
 ```bash
 # Example:
-export FLAGOS_BACKEND_CONFIG=torch_fl/backends_cuda.conf
+export FLAGOS_BACKEND_CONFIG=torch_fl/backends_nvidia.conf
 export FLAGGEMS_SOURCE_DIR=/path/to/FlagGems
 ```
 

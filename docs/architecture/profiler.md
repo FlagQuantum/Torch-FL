@@ -87,13 +87,32 @@ time to the wrong operator.
 ### 1.2 NVIDIA implementation — `cupti_device_tracer.cc`
 
 Every CUPTI/MCPTI type, callback-ID table, and activity-record layout mirror appears only in
-this file:
+this file and its `cupti_shim.h` (which nothing else includes):
 
 - `CuptiTracerInit` (file-level static) — arms CUPTI at module load; see §3.1
 - `bufferRequested` / `bufferCompleted` — CUPTI activity buffer callbacks
-- `CuptiDeviceTracer::processBuffer()` — decodes CUPTI activity records into `DeviceEvent`s
+- `CuptiDeviceTracer::processBuffer()` — decodes CUPTI activity records into `DeviceEvent`s.
+  Iteration ends on the iterator's own end-of-buffer signal; the per-buffer record bound is
+  `validSize / sizeof(uint32_t)`, the most records a buffer can physically hold, so a vendor
+  whose records are small and numerous (PPU emits a correlation record and a driver record per
+  runtime call) cannot be truncated by a flat record count
 - `cuptiActivityPushExternalCorrelationId` / `Pop...` — correlation push/pop
 - Kernel name demangling (`abi::__cxa_demangle`)
+- The runtime callback-id → API name lookup, which is **not** written by hand.
+  `csrc/profiler/cupti_shim.h` includes
+  `csrc/profiler/generated/cupti_runtime_cbid_names.inc`, a table of 523 entries
+  generated from CUPTI's own `cupti_runtime_cbid.h` by
+  `scripts/codegen/gen_cupti_runtime_cbid.py`. It used to be a switch holding ~20
+  ids with `default: return "cudaRuntime"`, so on CUDA 180 of 203 runtime events in
+  a plain matmul workload — and on PPU 72 of 117 — were exported under a single
+  indistinguishable label while the raw `cbid` sat unused in the metadata. The ids
+  are assigned by the vendor header and are append-only, so the table is derived
+  rather than maintained: `--check` re-renders the `.inc` from the committed `.txt`
+  and is run by the Codegen checks job, while `--refresh` re-parses the header and is
+  a reviewed action. An id the table does not name keeps the generic label rather
+  than a guessed one — the numeric `cbid` still identifies it — and MetaX is
+  unaffected: MCPTI ids are a different namespace and resolve through
+  `mcptiActivityGetApiName` (§6.2)
 - The 13 kernel metadata fields, matching torch-cuda exactly:
   `grid`, `block`, `registers per thread`, `shared memory`, `warps per SM`,
   `blocks per SM`, `est. achieved occupancy %`, `queued`, `context`, `stream`,
@@ -127,7 +146,10 @@ type. It does exactly two things — translate `DeviceEvent` into
 2. Add the tracer to the per-accelerator source selection in `csrc/CMakeLists.txt`. The
    build uses `GLOB_RECURSE`, so exactly one tracer factory must be compiled for every
    accelerator: CUPTI/MCPTI for CUDA, MetaX, and PPU; ROCtracer for DCU; and the
-   unavailable tracer for platforms without a supported activity API.
+   unavailable tracer for platforms without a supported activity API. That mapping is pinned
+   accelerator by accelerator in `tests/unit/test_device_tracer_selection.py`, so a new
+   accelerator has to be given a tracer deliberately instead of falling into the `else()`
+   arm — which is how PPU silently built the unavailable tracer until issue #411.
 3. Done. The kineto adaptor needs no vendor-specific changes.
 
 ---
@@ -273,23 +295,33 @@ byte-for-byte, which emits `8e-05` at small magnitudes.
 
 ## 4. Debug environment variables
 
-Both default to off. Note that they test for **being set**, not for a value, so
-`FLAGOS_KINETO_SHIM_DEBUG=0` still enables logging; unset it to turn it off.
+One switch, `FLAGOS_TRACE`, off by default. A build compiles exactly one device
+tracer (see `csrc/CMakeLists.txt`), so a per-tracer name would never have had
+more than one member — the tracer that exists is the one it turns on. It takes a
+boolean (`1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`, case-insensitive); an
+unrecognized value warns and reads as off, so `FLAGOS_TRACE=0` means what it
+says. Diagnostics it enables, by component:
 
-- **`FLAGOS_KINETO_SHIM_DEBUG`** — diagnostics for the kineto adaptor
-  (`flagos_kineto_profiler.cc`): how many events were drained at session stop; the window
-  `processTrace` received, linked/candidate counts, and how many entries the window
-  discarded; profiler registration and `configure()` calls.
+- **The kineto adaptor** (`flagos_kineto_profiler.cc`): how many events were drained at
+  session stop; the window `processTrace` received, linked/candidate counts, and how many
+  entries the window discarded; profiler registration and `configure()` calls.
 
-- **`FLAGOS_CUPTI_SHIM_DEBUG`** — diagnostics for the CUPTI tracer
-  (`cupti_device_tracer.cc`) and the dlopen shim (`cupti_shim.h`): which `libcupti` was bound
-  and its API version; callback registration and the `ActivityEnable` return value for each
-  kind; buffer requests and completions, and per-record decoding.
+- **The CUPTI tracer** (`cupti_device_tracer.cc`) and the dlopen shim (`cupti_shim.h`):
+  which `libcupti` was bound and its API version; callback registration and the
+  `ActivityEnable` return value for each kind; buffer requests and completions, and
+  per-record decoding.
 
-**Two warnings are deliberately not gated** by either switch: an empty `getLinkedActivity`
-callback, and an activity-record layout mismatch in the tracer. Both are rare but severe (the
-first silently zeroes device time), and silence is precisely what makes them hard to find, so
-they print unconditionally.
+- **The other vendor tracers** (`cann_device_tracer.cc`, `musa_mupti_device_tracer.cc`,
+  `gcu_topspti_device_tracer.cc`, `roctracer_device_tracer.cc`): setup and session
+  lifecycle logging, the same shape as the CUPTI tracer's.
+
+**Two warnings are deliberately not gated** by the switch: an empty
+`getLinkedActivity` callback, and an activity-record layout mismatch in the tracer.
+Both are rare but severe (the first silently zeroes device time), and silence is
+precisely what makes them hard to find, so they print unconditionally.
+
+To point a tracer at a non-default library, `FLAGOS_TRACER_LIBRARY` overrides the
+`dlopen` path; the shims that honor it are named per vendor below.
 
 ---
 
@@ -334,7 +366,7 @@ stay in sync with the test's (`gen_profiler_baseline.py::run_traced_ops()` versu
 so capture happens once):
 
 ```bash
-PYTHONPATH=$(pwd) bash scripts/with_cuda_libtorch.sh \
+PYTHONPATH=$(pwd) bash scripts/vendor/with_nvidia_libtorch.sh \
     python -m pytest tests/integration/test_profiler_parity.py -v -m main_ops
 ```
 
@@ -404,17 +436,80 @@ regressing into dangling halves is precisely the bug it guards against.
 
 Ascend profiling is implemented in `csrc/profiler/cann_device_tracer.cc` using CANN's public MSPTI activity API. It does not import `torch_npu`, parse file-oriented `msprof` output, or add CANN types to the generic Kineto adapter. MSPTI supplies epoch-nanosecond kernel, runtime/API, memcpy, and external-correlation records through asynchronous activity buffers; the tracer also decodes memset records when a CANN release emits them.
 
-`torch_fl` does not load `libmspti.so` during import. The C++ tracer resolves it lazily when a profiler session starts, so ordinary Ascend operator processes do not install the CANN interposer or pay its lifecycle cost. CANN 9.0 additionally checks the ELF process-start `LD_PRELOAD` state for memcpy and memset interception. A later `dlopen` cannot replace that requirement, so the memory-activity test is run with `LD_PRELOAD=/usr/local/Ascend/cann-9.0.0/tools/mspti/lib64/libmspti.so`. Without that process-start preload, the tracer degrades to kernel/runtime profiling and reports no memcpy/memset records. The library is optional: if it is absent, another MSPTI subscriber already owns the process, or activation fails, CPU profiling continues normally. MSPTI shutdown follows the measured order: unsubscribe first, then flush pending activity buffers; the tracer deliberately keeps the process-level MSPTI library loaded until process exit because CANN may retain interposed ACL function pointers.
+`torch_fl` does not load `libmspti.so` during import. The C++ tracer resolves it lazily when a profiler session starts, so ordinary Ascend operator processes do not install the CANN interposer or pay its lifecycle cost. Kernel and runtime/API records work under that lazy load.
+
+**Memcpy and memset are different**: CANN implements them by symbol interposition, so `libmspti.so` must already be in the ELF link map when `libascendcl.so` resolves those calls. A later `dlopen` cannot substitute, no matter how early it runs — measured with a standalone C program (no torch involved):
+
+```text
+no LD_PRELOAD, dlopen(mspti) then dlopen(ascendcl):  gpu_memcpy=0 gpu_memset=0
+LD_PRELOAD=libmspti.so:                              gpu_memcpy=3 gpu_memset=3
+```
+
+This is a *process startup* requirement. `.github/scripts/set_env_ascend.sh` therefore discovers the library next to every other Ascend startup prerequisite, but stores the prepared preload under the inert `ASCEND_MSPTI_PRELOAD` variable. The common integration runner supports a per-test `environment` mapping and expands that value into `LD_PRELOAD` only for the profiler contract process. The contract is still invoked with the identical command on every platform:
+
+```bash
+python -m pytest tests/integration/test_profiler_contract.py -v -m profiler
+```
+
+This narrow scope is required for correctness, not merely tidiness. A CI run that exported MSPTI job-wide produced sporadic `SIGSEGV` (`-11`) exits in otherwise healthy add, embedding, le, mean, and mm subprocesses before the profiler test was reached. CANN 9.0's interposer is therefore not safe to impose on arbitrary operator processes. Attaching the prerequisite as structured per-test environment data preserves the uniform command without destabilizing unrelated tests.
+
+Outside CI, the equivalent remains an environment export before starting the profiled Python process:
+
+```bash
+export LD_PRELOAD="$ASCEND_HOME/tools/mspti/lib64/libmspti.so${LD_PRELOAD:+:$LD_PRELOAD}"
+python workload.py
+```
+
+The environment script skips the prepared preload when the file is absent, so a CANN image without the profiling tools does not get an `LD_PRELOAD` that `ld.so` can only warn about.
+
+If the library is absent, another MSPTI subscriber already owns the process, or activation fails, CPU profiling continues normally. MSPTI shutdown follows the measured order: unsubscribe first, then flush pending activity buffers; the tracer deliberately keeps the process-level MSPTI library loaded until process exit because CANN may retain interposed ACL function pointers.
 
 MSPTI correlation IDs are remapped to nonzero 32-bit IDs for Kineto flow arrows. External-correlation records retain torch's profiler correlation ID separately, which enables linked ATen device-time attribution. Runtime records are coalesced per device correlation, preferring launch APIs for kernels and the corresponding copy/set API for transfers. Physical CANN device IDs are mapped to logical ordinals through `ASCEND_RT_VISIBLE_DEVICES` when set.
 
-The public CANN kernel record has no CUDA grid/block/occupancy fields; those fields are omitted rather than fabricated. CANN 9.0 declares `MSPTI_ACTIVITY_KIND_MEMSET` and emits real device records when the ACL memset symbols are resolved through the process-start MSPTI interposer. A direct global-symbol probe using `ctypes.CDLL(None)` produced positive-duration records for both `aclrtMemset` and `aclrtMemsetAsync`, including byte count, fill value, async flag, stream, device, and correlation metadata. A prior probe that called symbols through a separately loaded `libascendcl.so` handle bypassed the interposer and produced a false negative; it is not a valid capability test. Official Huawei MSPTI samples use the same process-start `LD_PRELOAD=libmspti.so` requirement. torch-fl therefore treats process-start preload as required for real memcpy/memset collection and verifies both memset variants in the Ascend integration gate. The implementation was measured on Ascend 910 hardware with CANN 9.0. Other CANN releases may remain unavailable until their MSPTI headers and runtime behavior are validated. Structural Ascend tests check real named positive-duration kernel/runtime/memcpy/memset activities, paired `ac2g` flows, external-correlation linkage, Chrome trace JSON, and repeated sessions.
+The public CANN kernel record has no CUDA grid/block/occupancy fields; those fields are omitted rather than fabricated. CANN 9.0 declares `MSPTI_ACTIVITY_KIND_MEMSET` and emits real device records when the ACL memset symbols are resolved through the process-start MSPTI interposer. A direct global-symbol probe using `ctypes.CDLL(None)` produced positive-duration records for both `aclrtMemset` and `aclrtMemsetAsync`, including byte count, fill value, async flag, stream, device, and correlation metadata. A prior probe that called symbols through a separately loaded `libascendcl.so` handle bypassed the interposer and produced a false negative; it is not a valid capability test. Other CANN releases may remain unavailable until their MSPTI headers and runtime behavior are validated.
+
+The shared cross-backend profiler contract (`tests/integration/test_profiler_contract.py` and `tests/integration/profiler_support.py`) exercises this on Ascend, but its memcpy and memset assertions are not symmetric. Both were measured on hardware against the same shared `profile_result()` workload (a small matmul+relu loop, a sort, and a host-to-device copy):
+
+- `test_profiler_memcpy_events` is gated on `mspti_preload_active()`, which checks `/proc/self/maps` for the actually loaded `libmspti.so` rather than trusting the `LD_PRELOAD` string. When the environment script has made the library available before process start, the workload's host-to-device copy produces a real positive-duration `gpu_memcpy` record; a missing or invalid library causes the test to skip explicitly instead of claiming a capability it does not have. The link map is sampled once at `profiler_support` import, which is the only moment that answers the question: the module is loaded as a pytest plugin before anything starts a profiler session, so a hit there can only come from a process-start preload. Sampling later would also see the lazy `dlopen` in `CannDeviceTracer::start()`, which does *not* enable interposition — measured on 910, a late check reports "preloaded" and then the memcpy assertion fails on a workload that produced no records.
+- `test_profiler_memset_events` stays disabled for Ascend regardless of preload. The direct `ctypes` probe above proves the CANN interception path itself works: `aclrtMemset`/`aclrtMemsetAsync` produce real `gpu_memset` records when called explicitly under preload. But nothing reachable from the shared workload calls that allocator path. `torch.zeros()` -- the only zeroing op the workload exercises -- routes to the `aclnnInplaceZero` kernel (`csrc/aten/backends/ascend/generated/ascend_kernels.cc`), not to the allocator's `aclrtMemset`/`aclrtMemsetAsync` calls in `csrc/runtime/accelerator/ascend/memory.cc`. Switching it only to make a profiler record appear would regress measured 910 latency from 12.7us to 133us at 1 MiB and from 17.4us to 9080us at 64 MiB (`aclrtMemsetAsync` is slower still). The high-performance kernel routing is therefore intentional, and the absent `gpu_memset` record is a correct-by-design capability difference.
+
+The device-side capability rows are a separate question from the memcpy/memset pair, and Ascend's were the last held back. `profiler_support.capabilities_for_platform` set `device = platform != "ascend"` and propagated that to `kernel`, `runtime`, `flow`, `linkage`, and `metadata`, so ten of the contract's twelve cases skipped on Ascend and the two that ran could not fail. That row described the tracer as it stood before MSPTI activity capture, not the tracer as it is. Measured on 910 with CANN 9.0 and the preload above, `11 passed, 1 skipped` — the skip is memset, and the eleven include the linkage case below. Re-run without the preload the same way and the result is `10 passed, 2 skipped` — the preload gates memcpy alone; kernel and runtime/API records arrive through `CannDeviceTracer`'s lazy `dlopen`, which does not need it.
+
+Device-time linkage was the last of those rows to report a real result, and the defect was in this repository rather than in CANN. `CannDeviceTracer::popCorrelation` called `msptiActivityPopExternalCorrelationId(kind, nullptr)`; MSPTI's own header documents that out-parameter as optional (`lastId [in] ... can be NULL`), but CANN 9.0 returns `MSPTI_ERROR_INVALID_PARAMETER` for a null pointer *without unwinding the stack*, and the tracer discarded the result. The external-correlation stack therefore grew monotonically for the process's life, so every activity record was stamped with the id most recently pushed — the op that starts *after* the launch rather than the one that issued it. Measured on 910 with the shared workload, the five `MatMulV2_*` kernels dispatched by `aten::matmul` carried the `External id`s of the `aten::empty` calls that followed them, the five `relu_forward_kernel_rank_1_0` kernels dispatched by `aten::relu` carried those of the `aten::empty_strided` calls, and the `Sort` and `Cast` kernels collapsed onto one id. The duration was not lost — `aten::matmul.device_time_total` read 98.0us against a `self_device_time_total` of 0.0us, so it arrived through Kineto's child aggregation — but the launching operator read zero, which is what `test_profiler_device_time_linkage` selects on. Passing a real address, as the CUPTI and MUPTI tracers already did, restores the pairing: measured again on 910, `aten::matmul` reads `self_device_time_total` 126.7us against `aten::empty` 0.0us, and every kernel record carries the id of its dispatcher. That is issue #425.
+
+The stack-not-unwound model is what the evidence distinguishes, not merely one candidate: it predicts the observed id for all fifteen device records of the shared workload and for every launch in an independent probe, and the C-level reproduction (`push(100)`, `push(200)`, `pop(NULL)` → error, `pop(&last)` → `200`) confirms the null call is a no-op that leaves both entries on the stack.
+
+That case carried an unconditional `xfail` until #426, added by #272 when `mm`/`bmm` moved from `cuda` to `flaggems` and the CUDA matmul stopped surfacing device time (FlagGems issue #6223). Unconditional was the wrong shape. `xfail` is not a skip — it runs the body and absorbs the outcome — so an all-platform marker does not narrow the contract, it converts the assertion's failures into XFAILs on every platform, including the four the known defect is not about. DCU, PPU and MUSA had each been recording `1 xpassed` in their profiler-contract runs, which is the assertion passing under a marker that would equally have swallowed it failing. #426 conditioned the marker on the two platforms with a measured reason to need it, `cuda` and `ascend`; #425 removed `ascend` again by fixing it, so the marker now names `cuda` alone and Ascend asserts.
+
+The one row that is genuinely absent is `cbid`. MSPTI's runtime record has no callback-id field — it carries the API name the vendor already resolved — so `cann_device_tracer.cc` names each `privateuse1_runtime` event from `record->name` and the union of its argument keys is `{External id, correlation, thread}`. The tracers that resolve an id through a table (CUPTI, roctracer, MUPTI, TOPSPTI) stamp it onto the event args, which is what the contract's `assert "cbid" in ...` was reading; that assertion is now gated on a `cbid` capability row, with an unconditional `assert keys` floor so the gate cannot degrade into asserting nothing. Ascend reaches the underlying property — distinct runtime calls stay distinguishable — by the other road, and `test_profiler_runtime_names_are_not_all_fallback` measures it directly. Synthesizing a `cbid` for MSPTI would mean keying one on the activity correlation, and CANN 9.0's callback surface returns a repeated stack-address-shaped value there rather than a stable per-callsite id (issue #195).
+
+Every CI backend runs this contract with the same command. `.github/configs/ascend.yml` carries no shell prefix; its structured `environment` field scopes the prepared preload to this process, and `.github/scripts/run_integration_tests.py` applies it without changing the command string.
+
+`test_profiler_runtime_names_are_not_all_fallback` is the one assertion in that contract
+whose threshold is a *rate*, so its evidence is stated per platform.
+`profiler_support.MAX_GENERIC_RUNTIME_FRACTION` caps the share of runtime events allowed
+to carry a tracer's placeholder name (the labels are listed in
+`profiler_support.GENERIC_RUNTIME_NAMES`). The bound was added in #186, where the
+NVIDIA table was replaced by the generated one above: measured at 180 of 203 (89%)
+degraded on CUDA and 72 of 117 (62%) on PPU before the change, and 0 of 117 on PPU after
+it. It has **not** been revalidated on MUSA or DCU, whose runtimes resolve names through
+`muptiGetCallbackName` and `roctracer_op_string` respectively rather than through a table
+in this repository; a platform whose vendor resolver regressed would now fail here with
+the unresolved `cbid` histogram in the message. MetaX never reaches the assertion (the
+shared fixture skips trace export on that platform), Ascend reaches it now that it
+declares runtime activity and passes at 0 of 15 measured on 910, and GCU does not run
+this file at all.
+
+`import torch_fl` deliberately does not re-exec the process to install the preload. Doing so would disturb file descriptors, multiprocessing, `torchrun`, and debuggers, and exporting the interposer job-wide demonstrably destabilizes unrelated CANN operator processes. Per-process integration environment data is the safe boundary at which to express this startup requirement.
+
+For hardware support reporting, the Ascend memcpy capability is measured only when MSPTI was actually loaded. An `LD_PRELOAD` environment variable by itself is not evidence of that; `ld.so` warns and continues for nonexistent paths.
+
 
 ## MUSA MUPTI integration
 
 MUSA uses `csrc/profiler/musa_mupti_device_tracer.cc` and the optional `mupti_shim.h`. The tracer
 keeps MUPTI types and record decoding below the generic `DeviceTracer` boundary, and CMake
-excludes CUPTI, ROCtracer, and MSPTI for `ACCELERATOR=musa`, leaving exactly one factory.
+excludes CUPTI, ROCtracer, and MSPTI for `FLAGOS_ACCELERATOR=musa`, leaving exactly one factory.
 `muptiActivityRegisterCallbacks` and the activity kinds are armed at session start, not shared
 library import, so ordinary MUSA execution does not load the profiler. The buffer callbacks decode
 `MUpti_ActivityKernel6`, `MUpti_ActivityMemcpy4`, `MUpti_ActivityMemset3`, `MUpti_ActivityAPI`,
@@ -426,8 +521,8 @@ MUPTI and Kineto use different timestamp clock domains on the validated host, so
 `muptiGetTimestamp()` against `CLOCK_REALTIME` at session start and stop and maps activity times
 with an affine conversion. The two correlation schemes remain independent: the MUPTI correlation
 ID pairs runtime and device records for `ac2g` flows, while `CUSTOM0` external records map to the
-Torch profiler ID used by `getLinkedActivity()`. `FLAGOS_MUPTI_LIBRARY` overrides library lookup,
-and `FLAGOS_MUPTI_DEBUG=1` enables setup diagnostics. The MTT S5000 validation captured real
+Torch profiler ID used by `getLinkedActivity()`. `FLAGOS_TRACER_LIBRARY` overrides library lookup, and
+`FLAGOS_TRACE` enables setup diagnostics. The MTT S5000 validation captured real
 positive-duration kernel, runtime, and memcpy records and valid Chrome JSON; CPU-only Kineto
 resolver behavior remains environment-dependent, so full profiler parity is not claimed.
 
@@ -438,7 +533,7 @@ Enflame TopsRider SDK ships a CUPTI-shaped tracing interface in
 `/opt/tops/extras/TOPSPTI` (`libtopspti.so`), which delivers kernel, memcpy, memset, runtime,
 and driver records through asynchronous activity buffers. The tracer keeps every TOPSPTI type
 below the generic `DeviceTracer` boundary, and CMake excludes CUPTI, ROCtracer, MSPTI, and
-MUPTI for `ACCELERATOR=gcu`, leaving exactly one `MakeDeviceTracer()` factory.
+MUPTI for `FLAGOS_ACCELERATOR=gcu`, leaving exactly one `MakeDeviceTracer()` factory.
 `topsptiActivityRegisterCallbacks` and the activity kinds are armed when a Kineto session
 starts, not at shared-library import, so ordinary GCU operator processes never load the
 vendor profiler. Records with implausible timestamps are dropped rather than emitted as
@@ -447,8 +542,8 @@ callback-name, and correlation metadata are copied before the buffer is released
 
 TOPSPTI reports its own device clock, so the tracer samples `topsptiGetTimestamp()` against
 `CLOCK_REALTIME` at session start and stop and maps activity times with the same affine
-conversion the MUPTI path uses. `FLAGOS_TOPSPTI_LIBRARY` overrides library lookup and
-`FLAGOS_TOPSPTI_DEBUG=1` enables setup diagnostics. When the SDK headers are missing at build
+conversion the MUPTI path uses. `FLAGOS_TRACER_LIBRARY` overrides library lookup and
+`FLAGOS_TRACE` enables setup diagnostics. When the SDK headers are missing at build
 time or the runtime library cannot be resolved, the GCU tracer compiles and reports as an
 unavailable stub and CPU-only profiling continues normally.
 

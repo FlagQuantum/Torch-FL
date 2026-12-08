@@ -15,8 +15,8 @@
 """Unit tests for the PrivateUse1 "flagos" profiler support work.
 
 Run (must go through the CUDA libtorch preload wrapper):
-    FLAGOS_BACKEND_CONFIG=torch_fl/configs/backends_cuda.conf \
-      bash scripts/with_cuda_libtorch.sh python -m pytest \
+    FLAGOS_BACKEND_CONFIG=torch_fl/configs/backends_nvidia.conf \
+      bash scripts/vendor/with_nvidia_libtorch.sh python -m pytest \
       tests/unit/test_profiler_privateuse1.py -v
 """
 
@@ -27,15 +27,57 @@ import os
 import tempfile
 
 import pytest
+
+# torch_fl goes first, and this is not cosmetic. It loads the device libraries
+# (`_preload_cuda_assets`, top of torch_fl/__init__.py) before importing torch;
+# the other order leaves torch's CUDAHooks cached against a process that has not
+# loaded them yet, and every later `torch.empty(..., device="flagos")` dies with
+# "Cannot initialize CUDA without ATen_cuda library". That is exactly the error
+# DCU's own import gate in .github/scripts/set_env_hygon.sh orders these two to
+# avoid, and exactly the one this file hit in CI (job 104244996282) on the
+# `torch.randn(512, 512, device="flagos")` inside test_stage_b_correlation_or_degrade.
+import torch_fl
 import torch
 from torch.profiler import ProfilerActivity, profile
 
-import torch_fl
+
+# Both spellings of the build's platform: setup.py writes the vendor name
+# ("nvidia", "metax") and CMake the platform id ("cuda").
+_CUPTI_BUILD = torch_fl._build_accelerator() in ("", "cuda", "nvidia", "metax")
+
+# Mirrors the synthetic tail of csrc/runtime/guard.h. Non-boxing Hygon owns a
+# real stream registry and carries HIP handles through the PrivateUse1 stream
+# ID, without depending on c10::cuda symbols.
+#
+# Spelled with both halves for the same reason as _CUPTI_BUILD above: the
+# record holds the vendor, and only `tsingmicro` spells its platform id the
+# same way. Keyed on the platform id alone this gate answered False on every
+# one of these builds -- the Hygon lane ran the test and failed on the
+# synthetic id the comment above predicts, which is how the omission surfaced
+# (run 40818353562, job artifact pytest-hygon-1).
+_GUARD_STREAM_IS_SYNTHETIC = torch_fl._build_accelerator() in (
+    "tsingmicro",
+    "gcu",
+    "enflame",
+    "musa",
+    "mthreads",
+    "bpu",
+    "drobotics",
+    "mps",
+    "apple",
+) or (
+    torch_fl._build_accelerator() in ("dcu", "hygon")
+    and "boxing" in torch_fl._build_config.KERNELS
+)
 
 
-_CUPTI_BUILD = torch_fl._build_accelerator() in ("", "cuda", "metax")
-
-
+@pytest.mark.skipif(
+    _GUARD_STREAM_IS_SYNTHETIC,
+    reason="this build's flagos GuardImpl reports a synthetic stream id 0 by "
+    "construction (csrc/runtime/guard.h falls through to "
+    "c10::Stream(UNSAFE, d, 0) for this accelerator), so distinct non-zero ids "
+    "are not the documented behavior here",
+)
 def test_guard_stream_is_real_not_synthetic():
     """The current stream id must be real, not a synthetic constant zero.
 
@@ -45,7 +87,7 @@ def test_guard_stream_is_real_not_synthetic():
     torch_fl/flagos/__init__.py aimed at FSDP compatibility -- they forward
     to ``torch.cuda.*``, which under the CPU-only torch wheel is either a
     dummy ``_StreamShim`` (unconditionally stream_id/cuda_stream=0, wired up
-    by torch_fl.accelerator.cuda._cuda_compat for triton) or, for
+    by torch_fl.accelerator.nvidia._cuda_compat for triton) or, for
     ``torch.cuda.Stream``, raises "Tried to instantiate dummy base class
     Stream" (the CPU wheel's native _CudaStreamBase is an unconditional
     stub). Neither path reaches c10::flagos::GuardImpl at all, so that
@@ -104,10 +146,13 @@ def test_stage_a_privateuse1_device_time():
 )
 def test_cupti_library_locatable():
     """Confirm the profiler library for the selected accelerator is loadable."""
-    accelerator = os.environ.get("ACCELERATOR", "cuda").lower()
+    # The wheel's own answer, not os.environ: FLAGOS_ACCELERATOR is a build
+    # input and no longer overrides the build record, so reading the shell here
+    # could look for MetaX's library on a CUDA build.
+    accelerator = torch_fl._build_accelerator() or "cuda"
     if accelerator == "metax":
         candidates = ["libmcpti.so"]
-        metax_path = os.environ.get("METAX_PATH", "/opt/maca")
+        metax_path = os.environ.get("MACA_PATH", "/opt/maca")
         candidates += glob.glob(os.path.join(metax_path, "lib", "libmcpti.so*"))
         candidates += glob.glob(os.path.join(metax_path, "lib64", "libmcpti.so*"))
     else:
@@ -138,7 +183,8 @@ def test_stage_b_chrome_trace_has_gpu_kernels():
     CUPTI-decoded names and non-zero durations. This is the core Stage B goal --
     torch.profiler capturing the CUDA kernel timeline via our dlopen'd CUPTI
     child profiler, on the CPU-torch + external libtorch_cuda stack (no CUDA
-    wheel). Running N matmuls must surface N sgemm kernels, not just one.
+    wheel). Running N matmuls must surface at least N matmul kernels, including
+    FlagGems kernels on the default NVIDIA route.
     """
     N = 10
     x = torch.randn(1024, 1024, device="flagos")
@@ -183,9 +229,11 @@ def test_stage_b_chrome_trace_has_gpu_kernels():
         for e in named
         if "sgemm" in str(e.get("name", "")).lower()
         or "gemm" in str(e.get("name", "")).lower()
+        or "mm_kernel" in str(e.get("name", "")).lower()
+        or "matmul" in str(e.get("name", "")).lower()
     ]
     assert sgemm, (
-        f"no matmul (sgemm) kernel captured; names={[e.get('name') for e in named][:5]}"
+        f"no matmul kernel captured; names={[e.get('name') for e in named][:5]}"
     )
     # We launched N matmuls; expect roughly N sgemm launches (allow some slack).
     assert len(sgemm) >= N // 2, f"expected ~{N} sgemm kernels, got {len(sgemm)}"
@@ -194,6 +242,56 @@ def test_stage_b_chrome_trace_has_gpu_kernels():
     )
 
 
+def _load_loaded_libtorch_fl(lib_path):
+    """Return a handle to the *already loaded* libtorch_fl.so, or skip.
+
+    The counters this test reads live in the copy torch_fl loaded at import.
+    ``ctypes.CDLL`` only dedups on the exact path string it is handed, so when a
+    second copy of the library is reachable -- a stale system-wide install on
+    ``LD_LIBRARY_PATH`` sitting next to the checkout's own build -- passing this
+    path loads that other file as a fresh link map and re-runs its TORCH_LIBRARY
+    static initializers. The second registration makes ``registerFallback`` throw
+    a ``c10::Error`` out of a static initializer, which is a ``std::terminate``:
+    the process aborts with SIGABRT and no test can report it.
+
+    So resolve the handle by soname instead when the path is not what the
+    process mapped. ``RTLD_NOLOAD`` turns a miss into an ``OSError`` rather than
+    a second load, which is what makes the two cases distinguishable at all.
+    """
+    try:
+        return ctypes.CDLL(lib_path, mode=os.RTLD_NOLOAD | os.RTLD_GLOBAL)
+    except OSError:
+        pass
+
+    target = os.path.realpath(lib_path)
+    try:
+        with open("/proc/self/maps") as maps:
+            mapped = sorted(
+                {
+                    os.path.realpath(entry.split()[-1])
+                    for entry in maps
+                    if entry.rstrip().endswith("libtorch_fl.so")
+                }
+            )
+    except OSError:
+        mapped = []
+    if mapped and target not in mapped:
+        pytest.skip(
+            f"a different libtorch_fl.so is already loaded ({mapped[0]}); loading "
+            f"{target} would re-run its static initializers and abort the process"
+        )
+    return ctypes.CDLL(lib_path)
+
+
+@pytest.mark.skipif(
+    torch_fl._build_accelerator()
+    not in ("", "cuda", "metax", "dcu", "musa", "ascend", "gcu"),
+    reason="the op<->kernel correlation bridge is driven by a device tracer, and "
+    "this accelerator compiles the unavailable one (csrc/profiler/, see "
+    "tests/unit/test_device_tracer_selection.py): with no activity API to hook, "
+    "pushCorrelationId has nothing to call it and a zero count is the documented "
+    "behavior rather than a regression",
+)
 def test_stage_b_correlation_or_degrade():
     """Stage B correlation test: verify pushCorrelationId/popCorrelationId are
     called when profiling PrivateUse1 activities.
@@ -212,7 +310,7 @@ def test_stage_b_correlation_or_degrade():
     lib_path = os.path.join(os.path.dirname(torch_fl.__file__), "lib", "libtorch_fl.so")
     if not os.path.exists(lib_path):
         pytest.skip(f"libtorch_fl.so not found at {lib_path}")
-    lib = ctypes.CDLL(lib_path)
+    lib = _load_loaded_libtorch_fl(lib_path)
     lib.flagos_kineto_get_correlation_push_count.restype = ctypes.c_uint64
     lib.flagos_kineto_get_correlation_pop_count.restype = ctypes.c_uint64
     lib.flagos_kineto_reset_correlation_counters.argtypes = []

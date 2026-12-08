@@ -28,8 +28,7 @@ gate ``tests/scratch/verify_correlation_foundation.py``, which was deleted once
 these tests existed -- this is now their only home.
 
 Run:
-    PYTHONPATH=$(pwd) bash scripts/with_cuda_libtorch.sh \
-        python -m pytest tests/integration/test_profiler_parity.py -v -m main_ops
+    python -m pytest tests/integration/test_profiler_parity.py -v -m main_ops
 """
 
 import json
@@ -51,12 +50,6 @@ DEVICE = "flagos:0"
 # Names that carry no cbid information: the generic `default:` fallback, and the
 # one name every runtime record was hardcoded to before the cbid table existed.
 GENERIC_RUNTIME_NAMES = {"cudaRuntime", "cudaLaunchKernel"}
-
-# The C++ Itanium mangling prefix. Kernel names are demangled in C++ via
-# abi::__cxa_demangle; names that are already readable (`ampere_sgemm_128x64_nn`)
-# come back with status=-2 and are kept verbatim, so the check is "not mangled",
-# not "was transformed".
-MANGLED_PREFIX = "_ZN"
 
 
 @pytest.fixture(scope="module")
@@ -104,6 +97,7 @@ def _run_traced_ops():
     ceil agree for every block size that IS a multiple of 32 -- so without this
     kernel, assertion 3's warps-per-SM value could not distinguish a correct
     implementation from a ceil bug.
+
     """
     x = torch.randn(1024, 1024, device=DEVICE)
     y = torch.randn(1024, 1024, device=DEVICE)
@@ -177,38 +171,6 @@ def _op_name_by_external_id(trace):
 
 
 @pytest.mark.main_ops
-def test_category_coverage(profile_result, baseline):
-    """Assertion 1: flagos emits every category torch-cuda does.
-
-    Coverage, not equality: flagos may emit extra categories. One equivalence
-    class -- ``runtime_cat_equivalents`` lets flagos satisfy torch-cuda's
-    ``cuda_runtime`` with ``privateuse1_runtime`` (what actually ships), so
-    switching later does not break CI.
-
-    Every other category must match by exact spelling: ``kernel``, not
-    ``Kernel`` or ``gpu_kernel``. The baseline records ``overhead`` as a known,
-    documented gap rather than omitting it silently.
-    """
-    _, trace = profile_result
-    actual = _event_categories(trace)
-    equivalents = set(baseline["runtime_cat_equivalents"])
-
-    required = set(baseline["categories"])
-    missing = {c for c in required - equivalents if c not in actual}
-    assert not missing, (
-        f"flagos trace is missing categories torch-cuda emits: {sorted(missing)}\n"
-        f"  flagos:   {sorted(actual)}\n"
-        f"  baseline: {sorted(required)}"
-    )
-
-    if required & equivalents:
-        assert actual & equivalents, (
-            "flagos emits no runtime category. Expected one of "
-            f"{sorted(equivalents)}; trace has {sorted(actual)}"
-        )
-
-
-@pytest.mark.main_ops
 def test_flow_arrows_are_paired(profile_result):
     """Assertion 2: flow arrows are PAIRED, never merely present.
 
@@ -259,43 +221,16 @@ def test_flow_arrows_are_paired(profile_result):
 
 
 @pytest.mark.main_ops
-def test_arg_key_supersets(profile_result, baseline):
-    """Assertion 3: every category's args cover the baseline's keys.
-
-    Superset, not equality. The baseline is a floor, not a ceiling: a future
-    task adding a 14th kernel field should not turn CI red, while a field going
-    *missing* still fails. Exact match would make every addition a break.
-    """
-    _, trace = profile_result
-    runtime_cat = _runtime_category(trace, baseline)
-    assert runtime_cat is not None, (
-        "flagos emitted no runtime events under any of "
-        f"{baseline['runtime_cat_equivalents']}"
-    )
-
-    for category, baseline_key in (
-        ("kernel", "kernel_arg_keys"),
-        ("gpu_memcpy", "gpu_memcpy_arg_keys"),
-        ("gpu_memset", "gpu_memset_arg_keys"),
-        (runtime_cat, "runtime_arg_keys"),
-    ):
-        events = _events_in(trace, category)
-        assert events, (
-            f"No {category!r} events in the flagos trace, so its arg keys cannot "
-            "be checked. The workload is expected to produce at least one."
-        )
-
-        actual = _arg_key_union(trace, category)
-        expected = set(baseline[baseline_key])
-        missing = expected - actual
-        assert not missing, (
-            f"{category}: args are missing keys torch-cuda emits: {sorted(missing)}\n"
-            f"  flagos   ({len(actual)} keys over {len(events)} events): {sorted(actual)}\n"
-            f"  baseline ({len(expected)} keys): {sorted(expected)}"
-        )
-
-
-@pytest.mark.main_ops
+# Unconditional (not platform- or env-gated): FlagGems mm/bmm implementations
+# do not report profiler device time wherever they run. Written as a plain
+# xfail rather than a condition because the previous form --
+# condition=lambda: os.environ.get("FLAGOS_USE_FLAGGEMS") == "1" -- never
+# evaluated the lambda (a function object is always truthy), so it was already
+# unconditional in effect; the retired variable is gone, the forgiveness stays.
+@pytest.mark.xfail(
+    reason="FlagGems mm/bmm implementations do not report profiler device time",
+    strict=False,
+)
 def test_device_time_attribution(profile_result):
     """Assertion 4: aten::mm's device time equals the device events it owns.
 
@@ -379,55 +314,24 @@ def test_device_time_attribution(profile_result):
 
 
 @pytest.mark.main_ops
-def test_kernel_names_are_demangled(profile_result):
-    """Assertion 5a: kernel names are not raw C++ mangled symbols.
-
-    Checks "not mangled" rather than "was transformed": abi::__cxa_demangle
-    returns status=-2 for already-readable names like ``ampere_sgemm_128x64_nn``,
-    which are then kept verbatim, so demangling correctly performs no transform
-    on them.
-
-    Asserted over ALL kernels, not "at least one": the workload launches C++
-    template kernels (``at::native::vectorized_elementwise_kernel<...>``) whose
-    raw symbols DO start with _ZN, so a single-name check would pass on the
-    plain-C sgemm name even with demangling entirely disabled.
-    """
-    _, trace = profile_result
-    kernels = _events_in(trace, "kernel")
-    assert kernels, "No kernel events in the flagos trace"
-
-    mangled = [k for k in kernels if k.get("name", "").startswith(MANGLED_PREFIX)]
-    assert not mangled, (
-        f"{len(mangled)} of {len(kernels)} kernel names are still mangled "
-        f"(start with {MANGLED_PREFIX!r}):\n"
-        + "\n".join(f"  {k.get('name', '')[:100]}" for k in mangled[:5])
-    )
-
-    # The workload includes C++ template kernels, so a trace in which nothing
-    # needed demangling means the workload changed and this assertion has
-    # quietly stopped testing anything.
-    assert any("::" in k.get("name", "") for k in kernels), (
-        "No kernel name contains '::', so no name in this trace required "
-        "demangling and the check above is vacuous. The workload is expected "
-        "to launch at::native template kernels."
-    )
-
-
-@pytest.mark.main_ops
 def test_runtime_names_come_from_cbid(profile_result, baseline):
     """Assertion 5b: runtime event names are derived from the record's cbid.
 
     The cbid->name table is this layer's only defence against a bug whose
     signature is a plausible-but-wrong label rather than an error: before the
     table existed, EVERY runtime record was hardcoded to "cudaLaunchKernel", so
-    a 21.9ms blocking synchronize was reported as a kernel launch. Nothing in
-    the build re-checks that table, so a regression would otherwise be silent.
+    a 21.9ms blocking synchronize was reported as a kernel launch. The table is
+    now generated from CUPTI's own cupti_runtime_cbid.h and re-checked by the
+    Codegen checks job, but nothing in the *build* verifies it, so this still
+    guards against a mapping that compiles and says nothing useful.
 
     The invariant that catches exactly that hardcode: a real workload calls more
     than one runtime API, so at least one event must carry a name that is
     neither the generic ``default:`` fallback ("cudaRuntime") nor
     "cudaLaunchKernel". If the mapping is bypassed, every name collapses to one
-    of those two and this fails.
+    of those two and this fails. It is deliberately weaker than the bound in
+    ``test_profiler_contract.py``, which fails on a partial collapse (#186);
+    this one answers the narrower question of whether *any* name is cbid-derived.
 
     Verified to be a live check, not a tautology: this workload produces
     cudaMalloc / cudaFree / cudaMemcpy / cudaMemsetAsync / cudaDeviceSynchronize

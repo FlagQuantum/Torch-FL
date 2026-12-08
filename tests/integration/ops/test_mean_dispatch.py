@@ -17,7 +17,7 @@ mean.dim dispatch tests
 
 Verifies that torch.mean(dim=...):
   - produces correct results on flagos device
-  - C++ wrapper routes to flaggems_python backend (default)
+  - the C++ wrapper uses the installed backend configuration
   - dispatch log confirms the actual backend used
 
 Usage:
@@ -32,6 +32,13 @@ import pytest
 import torch
 import torch_fl  # noqa: F401
 
+from backend_conf import (
+    _OVERRIDE_UNSERVED,
+    override_is_logged,
+    route_is_served,
+    routed_backend_or_none,
+)
+
 
 DEVICE = "flagos:0"
 
@@ -43,7 +50,7 @@ def _run_mean_subprocess(
     env.update(extra_env)
     code = (
         "import torch_fl, torch; "
-        "a = torch.randn(4,8,device='flagos:0'); "
+        "a = torch.randn(4,8,device='flagos:0',dtype=torch.float32); "
         "torch.mean(a, dim=-1)"
     )
     return subprocess.run(
@@ -51,6 +58,9 @@ def _run_mean_subprocess(
         env=env,
         capture_output=True,
         text=True,
+        # Same-device child; see test_add_dispatch.py for why this needs a
+        # timeout on a one-process-per-device runtime.
+        timeout=60,
     )
 
 
@@ -90,26 +100,17 @@ class TestMeanDimCorrectness:
         ref = a.cpu().mean(dim=-1)
         torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
 
-    @pytest.mark.cuda
-    def test_mean_matches_cuda(self):
-        if not torch.cuda.is_available():
-            pytest.skip("CUDA not available")
-        torch.manual_seed(3)
-        a_cuda = torch.randn(64, 128, device="cuda:0")
-        ref = torch.mean(a_cuda, dim=-1)
-        a = a_cuda.to(DEVICE)
-        out = torch.mean(a, dim=-1)
-        torch.testing.assert_close(out.cpu(), ref.cpu(), rtol=1e-4, atol=1e-4)
-
 
 class TestMeanDimDispatch:
     """Verify dispatch routing for mean.dim op."""
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
+        if not override_is_logged("mean.dim", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_mean_subprocess(
             {
-                "FLAGOS_LOG_DISPATCH": "1",
+                "FLAGOS_LOG": "dispatch",
                 "FLAGOS_OP_mean__dim": "flaggems_python",
             },
             check=False,
@@ -119,21 +120,18 @@ class TestMeanDimDispatch:
     @pytest.mark.flaggems
     @pytest.mark.main_ops
     def test_dispatch_log_flaggems_runtime(self):
-        """With the FlagGems runtime path on, mean.dim routes to flagos_python."""
-        result = _run_mean_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_USE_FLAGGEMS": "1"}
-        )
+        """mean.dim with FP32 input uses the route declared for Float."""
+        expected = routed_backend_or_none("mean.dim", dtype="Float")
+        if expected is None:
+            pytest.skip("mean.dim is routed to 'none' on this platform")
+        if not route_is_served("mean.dim", dtype="Float"):
+            pytest.skip(
+                f"this wheel did not compile the `{expected}` route the conf "
+                "names, so the op is unregistered and logs no dispatch"
+            )
+        result = _run_mean_subprocess({"FLAGOS_LOG": "dispatch"})
         assert result.returncode == 0, f"Failed:\n{result.stderr}"
-        assert "[flagos dispatch] mean.dim -> flagos_python" in result.stderr
-
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        result = _run_mean_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_mean__dim": "cuda"}
-        )
-        assert result.returncode == 0
-        assert "[flagos dispatch] mean.dim -> cuda" in result.stderr
+        assert f"[flagos dispatch] mean.dim -> {expected}" in result.stderr
 
 
 class TestMeanDimAscendDispatch:

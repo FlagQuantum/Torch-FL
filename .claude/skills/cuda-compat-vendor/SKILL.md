@@ -73,12 +73,12 @@ Three shapes exist, in increasing order of work:
 
 | Shape | Example | Runtime dir | Operator work |
 |---|---|---|---|
-| SDK ships a `libcudart` shim, `cuda_runtime.h` compiles | Hygon DCU (DTK) | **reuses `accelerator/cuda/*.cc` verbatim** — no vendor dir | none |
-| CUDA-compatible SDK, own detection | PPU | reuses `cuda` sources, `ACCELERATOR=cuda` + `PPU_SDK` detection | none |
-| CUDA-compatible but needs a shim layer | MetaX (cu-bridge/mxcc) | `accelerator/metax/` incl. `cudart_shim.c` + a `.version` script | none |
+| SDK ships a `libcudart` shim, `cuda_runtime.h` compiles | Hygon DCU (DTK) | **reuses `accelerator/nvidia/*.cc` verbatim** — no vendor dir | none |
+| CUDA-compatible SDK, own detection | PPU | reuses `cuda` sources, `FLAGOS_ACCELERATOR=cuda` + `PPU_SDK` detection | none |
+| CUDA-compatible but needs a shim layer | MetaX (cu-bridge) | `accelerator/metax/` incl. `cudart_shim.c` + a `.version` script | none |
 
 Read `csrc/runtime/accelerator/CMakeLists.txt` for how each is wired; DCU's
-branch (which globs `cuda/*.cc` from a non-cuda ACCELERATOR) is the cleanest
+branch (which globs `cuda/*.cc` from a non-cuda FLAGOS_ACCELERATOR) is the cleanest
 precedent and worth copying when the shim exists.
 
 ## Step 2 — extract the vendor .so set
@@ -127,13 +127,13 @@ already built without CUDA entries, and no later `CDLL` repairs it. The failure
 is silent — ops quietly run on CPU, or you get a device-mismatch error far from
 the cause.
 
-`scripts/with_cuda_libtorch.sh` exists precisely so nobody has to remember the
+`scripts/vendor/with_nvidia_libtorch.sh` exists precisely so nobody has to remember the
 `LD_PRELOAD` + `LD_LIBRARY_PATH` incantation. Run **everything** through it:
 
 ```bash
-scripts/with_cuda_libtorch.sh python -c "import torch_fl, torch; \
+scripts/vendor/with_nvidia_libtorch.sh python -c "import torch_fl, torch; \
     print(torch.randn(4,4,device='flagos') @ torch.randn(4,4,device='flagos'))"
-scripts/with_cuda_libtorch.sh pytest tests/integration/ops/ -v
+scripts/vendor/with_nvidia_libtorch.sh pytest tests/integration/ops/ -v
 ```
 
 If the vendor's `.so` lives somewhere non-default, point the script at it rather
@@ -142,15 +142,15 @@ needs extra libs (MetaX needs its shim, DCU pulls from the DTK tree).
 
 ## Step 4 — build wiring
 
-Which `ACCELERATOR` value to use depends on the shape from Step 1, and the choice
+Which `FLAGOS_ACCELERATOR` value to use depends on the shape from Step 1, and the choice
 is not cosmetic:
 
-- **Shim present, `cuda_runtime.h` compiles** — follow DCU: add an `ACCELERATOR`
+- **Shim present, `cuda_runtime.h` compiles** — follow DCU: add a `FLAGOS_ACCELERATOR`
   branch in `csrc/runtime/accelerator/CMakeLists.txt` that globs
   `${CMAKE_CURRENT_SOURCE_DIR}/cuda/*.cc`, and add no vendor runtime directory at
   all. Least code, least drift.
 - **CUDA-compatible with its own detection** — follow PPU: keep
-  `ACCELERATOR=cuda` and add SDK detection in `setup.py`.
+  `FLAGOS_ACCELERATOR=cuda` and add SDK detection in `setup.py`.
 - **Needs a shim layer** — follow MetaX: a real `accelerator/<vendor>/` directory
   with `cudart_shim.c` and a linker `.version` script.
 
@@ -160,7 +160,7 @@ wanting nvcc, something has pulled in a real CUDA dependency and the scheme's ma
 benefit is gone.
 
 ```bash
-ACCELERATOR=<vendor> CUDA_KERNEL=ON FLAGGEMS_KERNEL=OFF FLAGGEMS_PYTHON=OFF \
+FLAGOS_ACCELERATOR=<vendor> FLAGOS_BUILD_FLAGGEMS=OFF FLAGOS_BUILD_FLAGGEMS_CPP=OFF \
   pip install -e . --no-build-isolation
 ```
 
@@ -170,7 +170,7 @@ Build-only success proves very little here — constraint 4 means the interestin
 failures are at runtime. Compare against CPU:
 
 ```bash
-scripts/with_cuda_libtorch.sh pytest tests/integration/ops/ \
+scripts/vendor/with_nvidia_libtorch.sh pytest tests/integration/ops/ \
   -m "not flaggems and not flaggems_python" -v
 ```
 
@@ -178,7 +178,7 @@ Then confirm boxing is actually happening rather than silently falling back to
 CPU. A passing numerical test does **not** prove the vendor kernel ran:
 
 ```bash
-scripts/with_cuda_libtorch.sh python - <<'PY'
+scripts/vendor/with_nvidia_libtorch.sh python - <<'PY'
 import torch_fl, torch
 x = torch.randn(64, 64, device="flagos")
 y = (x @ x).sum()
@@ -205,13 +205,13 @@ scheme exists to avoid.
 
 - Step 1's dispatcher dump shows CUDA entries for `mm`/`add`/`_softmax`/`bmm`
 - Build succeeds with g++ only, no nvcc, linking only `torch_cpu_library`
-- `import torch_fl` clean through `scripts/with_cuda_libtorch.sh`
+- `import torch_fl` clean through `scripts/vendor/with_nvidia_libtorch.sh`
 - Operator suite passes, modulo the cold-start artifact above
 - Tensors stay on `flagos` through a compute chain (boxing confirmed, not fallback)
 - `torch.__version__` still ends in `+cpu`
 - `docs/vendors/<vendor>/installation.md` written, and
   `docs/reference/compatibility.md` plus `docs/reference/operator-support.md`
-  updated from **measured** results — per CLAUDE.md, unavailable hardware is
+  updated from **measured** results — per AGENTS.md, unavailable hardware is
   marked *not revalidated* rather than assumed
 
 ## Related

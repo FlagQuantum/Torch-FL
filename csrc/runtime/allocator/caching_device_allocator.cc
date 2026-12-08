@@ -4,46 +4,57 @@
 
 #if defined(USE_ASCEND)
 #include "backends/ascend_memory.h"
+#include "runtime/accelerator/ascend/acl_stream.h"
 #endif
 #if defined(USE_DCU)
-#include "backends/dcu_memory.h"
+#include "backends/hygon_memory.h"
+#endif
+#if defined(USE_ILUVATAR)
+#include "backends/iluvatar_memory.h"
 #endif
 #if !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_DCU) && \
-    !defined(USE_GCU) && !defined(USE_MUSA) && !defined(USE_BPU)
-#include "backends/cuda_memory.h"
+    !defined(USE_GCU) && !defined(USE_MUSA) && !defined(USE_BPU) && \
+    !defined(USE_KUNLUNXIN) && !defined(USE_MPS) && !defined(USE_ILUVATAR) && \
+    !defined(USE_CAMBRICON)
+#include "backends/nvidia_memory.h"
 #endif
 #if defined(USE_TSINGMICRO)
 #include "backends/tsingmicro_memory.h"
 #endif
 #if defined(USE_GCU)
-#include "backends/gcu_memory.h"
+#include "backends/enflame_memory.h"
 #endif
 #if defined(USE_MUSA)
-#include "backends/musa_memory.h"
+#include "backends/mthreads_memory.h"
 #endif
 #if defined(USE_BPU)
 #include "backends/bpu_memory.h"
+#endif
+#if defined(USE_KUNLUNXIN)
+#include "backends/kunlunxin_memory.h"
+#endif
+#if defined(USE_MPS)
+#include "backends/apple_memory.h"
+#endif
+#if defined(USE_CAMBRICON)
+#include "backends/cambricon_memory.h"
 #endif
 
 #include <c10/util/Exception.h>
 
 #include <algorithm>
-#include <cstdlib>
+#include <flagos_env.h>
 
 namespace c10::flagos {
 
 // Static singleton pointer for the deleter callback.
 CachingDeviceAllocator* CachingDeviceAllocator::instance_ = nullptr;
 
-// Check env var to determine if caching is enabled.
+// Check env var to determine if caching is enabled. Off by an explicit
+// 0/false/off/no; the caching allocator is what the flagos device gets unless
+// somebody asks for the vendor runtime's raw allocator instead.
 bool CachingDeviceAllocator::is_enabled() {
-  static bool enabled = []() {
-    const char* env = std::getenv("FLAGOS_USE_CACHING_ALLOCATOR");
-    if (env && std::string(env) == "0") {
-      return false;
-    }
-    return true;
-  }();
+  static bool enabled = flagos_env::EnvFlag("FLAGOS_USE_CACHING_ALLOCATOR", true);
   return enabled;
 }
 
@@ -54,7 +65,11 @@ CachingDeviceAllocator::CachingDeviceAllocator(
 }
 
 CachingDeviceAllocator::~CachingDeviceAllocator() {
-#if !defined(USE_TSINGMICRO) && !defined(USE_BPU) && !defined(USE_GCU)
+  // On MUSA, musaFree can reach a torn-down context from this static destructor
+  // and crash in muCtxGetCurrent. Process exit reclaims the remaining device
+  // allocations. Live cache release via empty_cache() still uses musaFree.
+#if !defined(USE_TSINGMICRO) && !defined(USE_BPU) && !defined(USE_GCU) && \
+    !defined(USE_KUNLUNXIN) && !defined(USE_MPS) && !defined(USE_MUSA)
   // Release all cached memory on destruction.
   // On TsingMicro, skip this — the TX runtime may already be shut down
   // at process exit, causing segfaults in txFree.
@@ -74,6 +89,20 @@ CachingDeviceAllocator::~CachingDeviceAllocator() {
   // why CI (glibc, no tcache reuse to mask it) hit it while a bare local run
   // did not. `torch_fl._C._empty_cache()` before exit is clean here too, so as
   // above this is teardown ordering rather than a bad free.
+  //
+  // Kunlunxin is skipped on the same grounds, but defensively rather than from
+  // a measurement: the exit ordering between libxpurt.so.2's own teardown and
+  // this function-local static has not been exercised, and every vendored
+  // runtime in this file that has been exercised turned out to need the skip.
+  // Leaking at exit costs nothing -- the driver reclaims the allocation when
+  // the process and its file descriptors go away.
+  //
+  // MPS joins them for the same reason in a different runtime: freeing a cached
+  // block sends -release to an MTLBuffer, and this destructor runs from
+  // __run_exit_handlers, after the Objective-C runtime and the Metal device the
+  // buffers came from have begun tearing down. `torch_fl._C._empty_cache()`
+  // before exit frees them cleanly while the runtime is still up; leaking the
+  // remainder lets the OS reclaim the pages at process exit.
   for (auto& state_ptr : device_states_) {
     if (state_ptr) {
       release_cached_blocks(*state_ptr);
@@ -96,6 +125,10 @@ CachingDeviceAllocator::DeviceState& CachingDeviceAllocator::get_device_state(
 }
 
 at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
+  TORCH_CHECK(
+      !shut_down_.load(std::memory_order_relaxed),
+      "flagos caching allocator is shut down; no allocation is possible "
+      "after interpreter exit");
   int device = -1;
   backend_->get_device_index(&device);
 
@@ -115,7 +148,13 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
                         static_cast<c10::DeviceIndex>(device < 0 ? 0 : device))};
   }
 
-  TORCH_CHECK(device >= 0, "CachingDeviceAllocator: invalid device index");
+  // A failed current-device probe must be reported before the allocation path.
+  // In particular, the zero-byte fallback must not mask a runtime failure.
+  TORCH_CHECK(
+      device >= 0,
+      "CachingDeviceAllocator: invalid device index for ",
+      nbytes,
+      " byte allocation");
 
   // Delegation path: the backend ships its own caching allocator (e.g. CUDA).
   // Route the allocation through it so flagos `empty` and boxed-kernel outputs
@@ -133,9 +172,18 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
                         static_cast<c10::DeviceIndex>(device))};
   }
 
-  // Use nullptr as stream for default stream allocations.
-  // In a more complete implementation, we would get the current stream.
   Stream_t stream = nullptr;
+#if defined(USE_ASCEND)
+  stream = reinterpret_cast<Stream_t>(
+      at::native::flagos::ascend::GetCurrentAclStreamForDevice(device));
+#elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_MACA) || \
+    defined(USE_MUSA) || \
+    ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)) && \
+     defined(FLAGOS_NATIVE_HOSTS))
+  // Keep native runtime pools separate per stream. Same-stream reuse is ordered by
+  // the queue; a free block must not be handed to a different queue prematurely.
+  stream = ::GetCurrentStreamForDevice(device);
+#endif
 
   Block* block = alloc_block(nbytes, stream, device);
   TORCH_CHECK(
@@ -219,6 +267,12 @@ Block* CachingDeviceAllocator::alloc_block(
 }
 
 void CachingDeviceAllocator::free_block(Block* block) {
+  if (shut_down_.load(std::memory_order_relaxed)) {
+    // The device runtime may already be gone. The OS reclaims this allocation
+    // with the process; keep the Block out of a pool initialised during exit.
+    static_cast<void>(block);
+    return;
+  }
   auto& state = get_device_state(block->device);
   std::lock_guard<std::recursive_mutex> lock(state.mutex);
 
@@ -228,6 +282,14 @@ void CachingDeviceAllocator::free_block(Block* block) {
   // Update stats.
   state.stats.bytes_allocated -= block->size;
   state.stats.num_free_calls++;
+
+#if defined(USE_MPS)
+  if (block->mps_default_snapshot) {
+    state.outstanding_events.emplace_back(block->mps_default_snapshot, block);
+    block->mps_default_snapshot = nullptr;
+    ++block->event_count;
+  }
+#endif
 
   // If there are outstanding events on other streams, defer the free.
   if (block->event_count > 0) {
@@ -380,7 +442,10 @@ bool CachingDeviceAllocator::release_cached_blocks(DeviceState& state) {
     std::vector<Block*> to_keep;
 
     for (auto* block : pool.blocks) {
-      if (!block->is_split()) {
+      // A block can be recorded after it has returned to the pool. Releasing it
+      // while that event is pending would free memory queued work still reads;
+      // process_events returns it to the pool once the event completes.
+      if (block->event_count == 0 && !block->is_split()) {
         to_release.push_back(block);
       } else {
         to_keep.push_back(block);
@@ -392,6 +457,12 @@ bool CachingDeviceAllocator::release_cached_blocks(DeviceState& state) {
       pool.blocks.insert(block);
     }
 
+#if defined(USE_ASCEND)
+    if (!to_release.empty()) {
+      // The SDK free can wait for device work only after the host has sent it.
+      at::native::flagos::ascend::WaitForAscendEagerSubmissions();
+    }
+#endif
     for (auto* block : to_release) {
       backend_->device_free(block->ptr);
       state.stats.bytes_reserved -= block->size;
@@ -449,6 +520,53 @@ void CachingDeviceAllocator::empty_cache() {
   }
 }
 
+void CachingDeviceAllocator::shutdown() {
+  std::lock_guard<std::recursive_mutex> lock(device_states_mutex_);
+  // A C++ destructor may free the final tensor after Python's exit hooks have
+  // run. Once this allocator is down, every later insertion in the block pools
+  // is disallowed, so no DataPtr may enter a free list.
+  shut_down_.store(true, std::memory_order_release);
+
+  if (backend_->provides_caching()) {
+    // Delegated allocators have already provided the cache. There is no flagos
+    // free list to receive a late DataPtr.
+    backend_->caching_empty_cache();
+  } else {
+    for (auto& state_ptr : device_states_) {
+      if (state_ptr) {
+        std::lock_guard<std::recursive_mutex> dev_lock(state_ptr->mutex);
+#if defined(USE_MPS)
+        for (auto* block : state_ptr->active_blocks) {
+          if (block->mps_default_snapshot) {
+            backend_->event_destroy(block->mps_default_snapshot);
+            block->mps_default_snapshot = nullptr;
+          }
+        }
+#endif
+        process_events(*state_ptr);
+        release_cached_blocks(*state_ptr);
+      }
+    }
+  }
+  // Keep the statistics alive for late observers. Every late free is rejected
+  // above, so the remaining device states hold no reusable or releasable data.
+  device_states_.clear();
+}
+
+bool CachingDeviceAllocator::owns_data_ptr(const at::DataPtr& ptr) const {
+  return ptr.get_deleter() ==
+      (backend_->provides_caching() ? &delegated_deleter : &block_deleter);
+}
+
+#if defined(USE_ASCEND)
+bool CachingDeviceAllocator::owns_data_ptr_on_stream(
+    const at::DataPtr& ptr, Stream_t stream) const {
+  if (ptr.get_deleter() != &block_deleter) return false;
+  const auto* block = static_cast<const Block*>(ptr.get_context());
+  return block && block->stream == stream;
+}
+#endif
+
 void CachingDeviceAllocator::record_stream(
     const at::DataPtr& ptr,
     Stream_t stream) {
@@ -472,13 +590,36 @@ void CachingDeviceAllocator::record_stream(
     return;
   }
 
+#if defined(USE_ASCEND) || (defined(FLAGOS_NATIVE_HOSTS) && \
+    (defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || \
+     defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR)))
+  // Free blocks stay in their allocation stream's pool. The queue
+  // orders reuse there, so only users on other streams need an event.
+  if (block->stream == stream) return;
+#endif
+
+#if defined(USE_ASCEND)
+  // A cross-stream event must follow any pending enqueue on the source stream.
+  at::native::flagos::ascend::FlushAscendEager();
+#endif
   auto& state = get_device_state(block->device);
   std::lock_guard<std::recursive_mutex> lock(state.mutex);
 
-  // If the block is already on this stream, nothing to do.
-  if (block->stream == stream) {
+#if defined(USE_MPS)
+  // The latest command buffer on the default Metal queue orders all earlier
+  // uses. Keep one snapshot per live block and queue it when the block is freed.
+  if (block->allocated &&
+      (!stream || stream == ::GetDefaultStreamForDevice(block->device))) {
+    auto& snapshot = block->mps_default_snapshot;
+    if (!snapshot) {
+      TORCH_CHECK(backend_->event_create(&snapshot) == Success,
+                  "MPS default stream snapshot allocation failed");
+    }
+    TORCH_CHECK(backend_->event_record(snapshot, stream) == Success,
+                "MPS default stream snapshot recording failed");
     return;
   }
+#endif
 
   // Record an event on the given stream. When the event completes,
   // we know the stream is done using this block.
@@ -491,6 +632,21 @@ void CachingDeviceAllocator::record_stream(
 
   block->event_count++;
   state.outstanding_events.push_back({event, block});
+}
+
+std::pair<size_t, size_t> CachingDeviceAllocator::get_memory_info(int device) {
+  int previous = -1;
+  TORCH_CHECK(backend_->get_device_index(&previous) == Success,
+              "Failed to read the current device for memory info");
+  TORCH_CHECK(backend_->set_device(device) == Success,
+              "Failed to select device for memory info");
+  size_t free = 0, total = 0;
+  const auto status = backend_->get_memory_info(&free, &total);
+  const auto restore_status = backend_->set_device(previous);
+  TORCH_CHECK(status == Success, "Failed to query physical device memory");
+  TORCH_CHECK(restore_status == Success, "Failed to restore device after memory query");
+  // The device SDK can report an advisory free count above its capacity.
+  return {std::min(free, total), total};
 }
 
 AllocatorStats CachingDeviceAllocator::get_stats(int device) {
@@ -506,14 +662,27 @@ AllocatorStats CachingDeviceAllocator::get_stats(int device) {
   return state.stats;
 }
 
-void CachingDeviceAllocator::reset_stats(int device) {
+void CachingDeviceAllocator::reset_peak_stats(int device) {
   if (backend_->provides_caching()) {
     backend_->caching_reset_peak_stats(device);
     return;
   }
   auto& state = get_device_state(device);
   std::lock_guard<std::recursive_mutex> lock(state.mutex);
-  state.stats = AllocatorStats{};
+  // Peaks only, and re-based on the live totals rather than zeroed. This is what
+  // the delegating path above gets from the platform allocator's resetPeakStats,
+  // and what torch.cuda.reset_peak_memory_stats documents, so both paths now
+  // answer the same question: "how much has been live at once since the reset".
+  //
+  // Zeroing the whole struct instead (the previous behaviour) dropped
+  // bytes_allocated/bytes_reserved too, so the next peak read measured only what
+  // the call allocated on top of an allocator that reported itself empty -- a
+  // resident model's weights simply vanished from the number. The num_* counters
+  // in the same struct are cumulative and belong to no watermark, so they are
+  // left alone; a reset that restarted them would break every caller that takes
+  // a delta across it.
+  state.stats.peak_allocated = state.stats.bytes_allocated;
+  state.stats.peak_reserved = state.stats.bytes_reserved;
 }
 
 // Static deleter invoked by DataPtr when a tensor is freed. The context is the
@@ -550,8 +719,17 @@ CachingDeviceAllocator* GetCachingAllocator() {
 #elif defined(USE_DCU)
     // DCU: DTK's CUDA compatibility layer supplies the runtime API, and caching
     // delegates to torch's own allocator via the device-generic registry --
-    // c10::hip under the hood, no c10::cuda symbols (see backends/dcu_memory.h).
+    // c10::hip under the hood, no c10::cuda symbols (see backends/hygon_memory.h).
     auto backend = std::make_unique<DcuDeviceMemory>();
+    alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
+#elif defined(USE_ILUVATAR)
+    // Iluvatar corex: the CUDA-shaped C runtime directly, with flagos's own
+    // caching on top. Unlike the CUDA platform there is no torch CUDA storage to
+    // share a pool with -- iluvatar is not a boxing platform -- so the
+    // c10::cuda::CUDACachingAllocator delegation is dropped rather than kept
+    // (see backends/iluvatar_memory.h), which is what keeps libc10_cuda.so out
+    // of the wheel.
+    auto backend = std::make_unique<IluvatarDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #elif defined(USE_GCU)
     auto backend = std::make_unique<GcuDeviceMemory>();
@@ -559,7 +737,7 @@ CachingDeviceAllocator* GetCachingAllocator() {
 #elif defined(USE_MUSA)
     // MUSA: raw musa* runtime with flagos's own caching on top. The vendor
     // MUSACachingAllocator claims the same PrivateUse1 allocator slot flagos
-    // registers, so it is deliberately not delegated to (see musa_memory.h).
+    // registers, so it is deliberately not delegated to (see mthreads_memory.h).
     auto backend = std::make_unique<MusaDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #elif defined(USE_BPU)
@@ -567,6 +745,27 @@ CachingDeviceAllocator* GetCachingAllocator() {
     // contract functions, which also own the virtual->physical map the
     // zero-copy inference path needs.
     auto backend = std::make_unique<BPUDeviceMemory>();
+    alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
+#elif defined(USE_KUNLUNXIN)
+    // Kunlunxin XPU: raw xpu_* runtime behind the flagos contract functions,
+    // with flagos's own caching on top. The XPU SDK ships no caching allocator
+    // to delegate to (see backends/kunlunxin_memory.h).
+    auto backend = std::make_unique<KunlunxinDeviceMemory>();
+    alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
+#elif defined(USE_CAMBRICON)
+    // Cambricon MLU: cnrtMalloc via the accelerator/cambricon contract
+    // functions, with flagos's own block pool on top. The Neuware toolkit ships
+    // no caching allocator of its own to delegate to -- torch_mlu brings
+    // MLUCachingAllocator, but torch_mlu is not installed by design -- so
+    // provides_caching() stays at its false default.
+    auto backend = std::make_unique<CambriconDeviceMemory>();
+    alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
+#elif defined(USE_MPS)
+    // Apple Metal: MTLBuffers from the accelerator/apple contract functions, with
+    // flagos's own block pool on top. There is no Apple caching allocator to
+    // delegate to (MPSDeviceMemory leaves provides_caching() at the default
+    // false), and torch's own MPS allocator claims a different slot entirely.
+    auto backend = std::make_unique<MpsDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #else
     // CUDA (and Metax, which uses CUDA-compatible API)

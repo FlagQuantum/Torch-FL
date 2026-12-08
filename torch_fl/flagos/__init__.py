@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import contextlib
-import os
+import sys
 import time
+import types
 
 import torch
 
 from .. import _C  # type: ignore[misc]
+from .._platform import build_info, detect_platform
+from ..compat import triton as _triton_compat
 
+from . import _streams
 from . import meta  # noqa: F401
 
 
@@ -27,12 +30,39 @@ _initialized = False
 
 
 def _platform() -> str:
-    marker = os.path.join(os.path.dirname(__file__), "..", "lib", "flagos_platform")
+    return detect_platform()
+
+
+def _has_cuda_runtime() -> bool:
+    """Whether torch.cuda is backed by a real CUDA runtime on this build.
+
+    Every vendor branch below (Ascend ACL, Enflame tops, MUSA) exists for
+    accelerators that have no CUDA runtime at all. The obvious test for "no CUDA
+    runtime" -- ``torch._C._cuda_getCurrentStream`` -- is really a test for "torch
+    was compiled with CUDA", and the CPU torch wheel that torch_fl drives against
+    an external libtorch_cuda.so fails it while the runtime underneath is
+    perfectly real. Reading it as a vendor signal sends NVIDIA runs down the
+    Ascend path, where constructing a stream raises "libascendcl.so not found"
+    and every autotuned Triton kernel is misreported as failing to compile.
+    """
+    if hasattr(torch._C, "_cuda_getCurrentStream"):
+        return True
     try:
-        with open(marker) as stream:
-            return stream.read().strip()
-    except OSError:
-        return ""
+        from torch_fl.accelerator.nvidia._cuda_compat import cuda_shim_active
+    except Exception:
+        return False
+    return cuda_shim_active()
+
+
+def _cuda_stream_shim(device):
+    """A CUDA stream stand-in for a build whose torch has no CUDA stream class.
+
+    Same object ``torch.cuda.current_stream`` returns on such a build, so both
+    spellings denote the same (null) stream the boxing kernels submit to.
+    """
+    from torch_fl.accelerator.nvidia._cuda_compat import _StreamShim, _device_index
+
+    return _StreamShim(_device_index(device))
 
 
 class device:
@@ -55,7 +85,8 @@ class device:
         return False
 
 
-def is_available():
+@torch.compiler.assume_constant_result
+def is_available() -> bool:
     return _C._get_device_count() > 0
 
 
@@ -63,11 +94,17 @@ def device_count() -> int:
     return _C._get_device_count()
 
 
-def current_device():
+def current_device() -> int:
+    if torch.compiler.is_dynamo_compiling():
+        # Dynamo guards this public query on the selected accelerator index.
+        return torch.accelerator.current_device_index()
     return _C._get_device()
 
 
-def set_device(device) -> None:
+def set_device(device: torch.device | str | int) -> None:
+    """Select a FlagOS device by index or indexed device specification."""
+    if isinstance(device, (str, torch.device)):
+        device = torch.accelerator._get_device_index(device)
     return _C._set_device(device)
 
 
@@ -101,71 +138,35 @@ def is_initialized():
 def _lazy_init():
     global _initialized
     if is_initialized():
+        from ..compat.flaggems.autotune import refresh_tune_space
+
+        # A lane whose first device touch happened after `import flag_gems`
+        # reaches the tune-space repair only here; see the function.
+        refresh_tune_space(build_info().vendor)
         return
     _C._init()
     _initialized = True
 
-    # Eagerly import FlagGems to avoid deep import chain during dispatch.
-    # FlagGems has a deep lazy import chain (fused → FLA → utils → models → sqlalchemy)
-    # that can exceed Python's recursion limit when triggered inside PyTorch dispatch.
+    from ..compat.cuda import is_active
+    from ..compat.flaggems.runtime import initialize
+
+    initialize(build_info().vendor, is_active())
+
+    # Advanced indexing on this device takes the C++ dispatcher and needs no
+    # Python patch here. `index.Tensor` is registered on PrivateUse1 from
+    # csrc/aten/generated/register.inc, so `x[:, tensor_idx]` and its siblings
+    # reach `IndexTensorKernelCuda` directly.
     #
-    # Not just ImportError: FlagGems' vendor autodetect raises RuntimeError("No
-    # device were detected on your machine") when it is installed but cannot
-    # identify the backend -- which is the normal state on a vendor box whose
-    # Triton plugin is absent, and must not take down device init. The FlagGems
-    # kernels are optional everywhere; whatever is not registered runs on the
-    # native or CPU path.
-    try:
-        import flag_gems  # noqa: F401
-    except Exception:
-        pass  # FlagGems unavailable or undetectable here, skip
-
-    # Monkey-patch Tensor.__getitem__ to work around PyTorch C++ dispatch issue
-    # with advanced indexing on custom devices. The C++ __getitem__ fails for
-    # patterns like x[:, tensor_idx] but torch.ops.aten.index.Tensor works.
-    import torch
-
-    _original_getitem = torch.Tensor.__getitem__
-
-    _Tensor = torch.Tensor
-    _full_slice = slice(None, None, None)
-    _aten_index = torch.ops.aten.index.Tensor
-
-    def _patched_getitem(self, indices):
-        # Fast path: the workaround only applies to a tuple of indices that
-        # contains at least one Tensor. Anything else (the vast majority of
-        # __getitem__ calls, e.g. x[:, -1:]) returns immediately, avoiding the
-        # device property access and any tuple scan.
-        if type(indices) is not tuple:
-            return _original_getitem(self, indices)
-
-        has_tensor = False
-        for idx in indices:
-            if isinstance(idx, _Tensor):
-                has_tensor = True
-                break
-        if not has_tensor:
-            return _original_getitem(self, indices)
-
-        # Only patch for our device
-        if self.device.type not in ("privateuseone", "flagos"):
-            return _original_getitem(self, indices)
-
-        # Convert to list for aten.index.Tensor
-        indices_list = []
-        for idx in indices:
-            if isinstance(idx, _Tensor):
-                indices_list.append(idx)
-            elif idx is _full_slice or idx == _full_slice:
-                indices_list.append(None)
-            else:
-                # Non-trivial slice / int / other — fall back to original
-                return _original_getitem(self, indices)
-
-        # Use aten.index.Tensor which works correctly
-        return _aten_index(self, indices_list)
-
-    torch.Tensor.__getitem__ = _patched_getitem
+    # Do not reintroduce a `torch.Tensor.__getitem__` assignment. It is a
+    # CPython special method, so assigning to it also populates the type's
+    # `sq_item` slot and `PySequence_Check()` flips from 0 to 1 for *every*
+    # Tensor, on every device. `torch.tensor([tensor(1.), tensor(2.)])` then
+    # takes the sequence-protocol branch in
+    # `torch/csrc/utils/tensor_new.cpp::compute_sizes`, calls
+    # `PySequence_Length`, and raises `TypeError: len() of a 0-d tensor` --
+    # including for CPU tensors, in a process that merely touched a non-CPU
+    # device. Restoring the attribute afterwards does not undo it; only never
+    # assigning it does.
 
 
 from .random import *  # noqa: F403, E402
@@ -258,6 +259,11 @@ def memory_reserved(device=None):
     return _C._memory_reserved(device)
 
 
+def mem_get_info(device=None):
+    """Return physical free and total device memory in bytes."""
+    return _C._mem_get_info(_device_index(device))
+
+
 def reset_peak_memory_stats(device=None):
     """Reset the peak memory statistics tracked by the allocator.
 
@@ -276,9 +282,22 @@ def reset_peak_memory_stats(device=None):
 
 
 class Stream(torch.cuda.Stream):
-    """Flagos stream that wraps a CUDA stream (same GPU memory)."""
+    """Create a stream for the wheel's device runtime.
+
+    On Hygon and MUSA, the public constructor returns a ``torch.Stream`` backed
+    by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
+    """
 
     def __new__(cls, device=None, priority=0, **kwargs):
+        if (
+            cls is Stream
+            and not kwargs
+            and _platform() in {"dcu", "musa"}
+            and hasattr(_C, "_get_native_current_raw_stream")
+        ):
+            # FSDP passes the object directly to Tensor.record_stream. The
+            # CUDA-derived facade cannot supply a PrivateUse1 c10 stream.
+            return _streams.create_guard_stream(_device_index(device), priority)
         if device is None:
             device = current_device()
         try:
@@ -290,22 +309,15 @@ class Stream(torch.cuda.Stream):
             raise
 
     def __init__(self, device=None, priority=0, **kwargs):
-        # On Ascend with no CUDA, __new__ returns object.__new__(cls) and we need
-        # a full native implementation. Import ACL late to avoid crashing on CUDA.
-        if not hasattr(torch._C, "_cuda_getCurrentStream"):
-            if _platform() == "gcu":
-                from torch_fl.accelerator.gcu.tops_stream import TopsStream
+        native = _streams.create_stream(device, priority)
+        if native is not None:
+            self._stream = native
 
-                self._stream = TopsStream(device, priority)
-            else:
-                from torch_fl.accelerator.ascend.acl_stream import AclStream
-
-                self._stream = AclStream(device, priority)
-            # Set device attribute for __repr__ compatibility with torch.cuda.Stream
-            self.device = self._stream.device
-        else:
-            # Real torch.cuda.Stream path: __new__ constructed it, do nothing.
-            pass
+    @property
+    def device(self):
+        if hasattr(self, "_stream"):
+            return self._stream.device
+        return super().device
 
     def __repr__(self):
         if hasattr(self, "_stream"):
@@ -349,80 +361,48 @@ class Stream(torch.cuda.Stream):
             return self._stream.handle
         return self.cuda_stream
 
+    @property
+    def musa_stream(self):
+        if hasattr(self, "_stream"):
+            return self._stream.handle
+        return self.cuda_stream
 
-class _DefaultStreamHandle:
-    """Minimal stream stand-in for backends with no CUDA runtime.
+    @property
+    def mlu_stream(self):
+        """Raw cnrt queue handle, the name Triton's mlu driver reads.
 
-    Vendor Triton launchers (and FlagGems through them) want an object exposing
-    a raw stream handle, under whichever name their vendor uses -- ``cuda_stream``
-    for CUDA-derived backends, ``gcu_stream`` for Enflame's triton_gcu. On
-    Enflame GCU, Ascend and MUSA the kernels go to the vendor's default stream,
-    which every one of them denotes with handle 0. The synchronization those
-    backends need already happens in their own op paths, so
-    ``synchronize``/``wait_stream`` have nothing to do here.
-    """
+        ``triton/backends/mlu/driver.py`` does
+        ``torch.mlu.current_stream(idx).mlu_stream``. On this platform torch.mlu
+        is torch_fl's own shim over this module (see
+        torch_fl/accelerator/cambricon/_cambricon_compat.py), so the attribute
+        belongs here next to the musa/gcu spellings rather than being arranged
+        around in the shim.
+        """
+        if hasattr(self, "_stream"):
+            return self._stream.handle
+        return self.cuda_stream
 
-    __slots__ = ("cuda_stream", "gcu_stream", "musa_stream", "device_index")
+    @property
+    def device_index(self):
+        if hasattr(self, "_stream"):
+            return self._stream.device_index
+        return super().device_index
 
-    def __init__(self, device_index: int = 0):
-        self.cuda_stream = 0
-        self.gcu_stream = 0
-        get_musa_stream = getattr(_C, "_get_musa_current_raw_stream", None)
-        self.musa_stream = get_musa_stream(device_index) if get_musa_stream else 0
-        self.device_index = device_index
+    @property
+    def stream_id(self):
+        if hasattr(self, "_stream"):
+            return self._stream.stream_id
+        return super().stream_id
 
-    def __int__(self) -> int:
-        return 0
-
-    def synchronize(self):
-        pass
-
-    def wait_stream(self, other):
-        pass
-
-    def query(self) -> bool:
-        return True
-
-    def wait_event(self, event):
-        return None
+    @property
+    def device_type(self):
+        if hasattr(self, "_stream"):
+            return self._stream.device_type
+        return super().device_type
 
 
 def _real_current_stream(device=None):
-    """Resolve the actual current CUDA stream as a real ``torch.cuda.Stream``.
-
-    Under MetaX boxing, ``torch.cuda.current_stream`` is monkey-patched to a
-    lightweight shim (only ``.cuda_stream``, for triton/FlagGems launch), which
-    is NOT a real Stream and makes ``torch.cuda.Event.record()`` fail with
-    "invalid StreamId". We instead read the true stream tuple straight from the
-    C++ runtime (``_cuda_getCurrentStream``) and rebuild a real Stream from it,
-    so events record/wait on the same physical (default) stream the boxing
-    kernels submit to.
-
-    On a vendor backend with no CUDA runtime at all (Enflame GCU, Ascend, MUSA)
-    ``_cuda_getCurrentStream`` does not exist and ``torch.cuda`` cannot even be
-    lazily initialized ("Torch not compiled with CUDA enabled"). There is no CUDA
-    stream to describe, so return a stand-in carrying the vendor's default stream
-    handle: callers such as FlagGems' Triton launcher only read ``.cuda_stream``
-    off the result, and those backends submit to their default stream.
-    """
-    idx = current_device() if device is None else int(device)
-    if hasattr(_C, "_get_musa_current_raw_stream"):
-        return _DefaultStreamHandle(idx)
-    if not hasattr(torch._C, "_cuda_getCurrentStream"):
-        if _platform() == "gcu":
-            from torch_fl.accelerator.gcu.tops_stream import current_tops_stream
-
-            return current_tops_stream(idx)
-        from torch_fl.accelerator.ascend.acl_stream import current_acl_stream
-
-        try:
-            return current_acl_stream(idx)
-        except RuntimeError:
-            return _DefaultStreamHandle(idx)
-    stream_id, device_index, device_type = torch._C._cuda_getCurrentStream(idx)
-    return torch.cuda.Stream(
-        stream_id=stream_id, device_index=device_index, device_type=device_type
-    )
+    return _streams.current_stream(device)
 
 
 class _HostTimedEvent:
@@ -466,41 +446,98 @@ class _HostTimedEvent:
             raise RuntimeError("elapsed_time called on an unrecorded event")
         return (end_event._t - self._t) * 1000.0  # ms, matching torch.cuda.Event
 
+    def hardware_time(self, end_event):
+        """Device-side duration in nanoseconds, the name Triton's mlu bench uses.
+
+        ``triton/testing.py``'s Cambricon ``do_bench`` estimates a kernel from
+        ``start_event.hardware_time(end_event) / 1000 / 5`` and expects
+        nanoseconds, which on real torch_mlu comes from
+        ``cnrtNotifierElapsedTime``. This event has no device timestamp to read --
+        ``record`` drains the queue and reads the host clock -- so the host-clock
+        duration is reported in the unit the caller expects. That is a wall-time
+        estimate of a drained launch, which is what an autotuner compares
+        candidates by; it is not device-only occupancy time.
+        """
+        return self.elapsed_time(end_event) * 1e6
+
 
 class Event(torch.cuda.Event):
-    """Flagos event backed by CUDA or native ACL runtime state."""
+    """A FlagOS event backed by the device runtime when available.
+
+    Other runtimes use the device's event when available and the host clock as
+    a fallback.
+    """
 
     def __new__(
         cls, enable_timing=False, blocking=False, interprocess=False, external=False
     ):
-        if not hasattr(torch._C, "_cuda_getCurrentStream"):
-            try:
-                obj = object.__new__(cls)
-                if _platform() == "gcu":
-                    from torch_fl.accelerator.gcu.tops_stream import TopsEvent
+        platform = _platform()
+        native_event = hasattr(_C, "_get_native_current_raw_stream") and not (
+            blocking or interprocess or external
+        )
+        if platform == "cuda" and native_event:
+            return torch.Event(device="flagos", enable_timing=enable_timing)
+        if not _has_cuda_runtime():
+            if platform == "musa" and native_event:
+                return torch.Event(device="flagos", enable_timing=enable_timing)
+            # One spelling of the host-clock fallback for the arms below, so they
+            # differ only in which vendor class they try first.
+            host_timed = dict(
+                enable_timing=enable_timing,
+                blocking=blocking,
+                interprocess=interprocess,
+                external=external,
+            )
+            if _platform() == "gcu":
+                try:
+                    from torch_fl.accelerator.enflame.tops_stream import TopsEvent
 
-                    obj._event = TopsEvent(
-                        enable_timing=enable_timing,
-                        blocking=blocking,
-                        interprocess=interprocess,
-                        external=external,
-                    )
-                else:
+                    obj = object.__new__(cls)
+                    obj._event = TopsEvent(**host_timed)
+                    return obj
+                except RuntimeError:
+                    return _HostTimedEvent(**host_timed)
+            if _platform() == "ascend":
+                try:
                     from torch_fl.accelerator.ascend.acl_stream import AclEvent
 
+                    obj = object.__new__(cls)
                     obj._event = AclEvent(
                         enable_timing=enable_timing,
                         blocking=blocking,
                         external=external,
                     )
+                    return obj
+                except RuntimeError:
+                    return _HostTimedEvent(**host_timed)
+            if _platform() == "mps":
+                # Apple Silicon: MTLSharedEvent is a real device event, so timing
+                # is measured on the queue rather than on the host clock.
+                from torch_fl.accelerator.apple.mps_stream import MpsEvent
+
+                obj = object.__new__(cls)
+                obj._event = MpsEvent(**host_timed)
                 return obj
-            except RuntimeError:
-                return _HostTimedEvent(
-                    enable_timing=enable_timing,
-                    blocking=blocking,
-                    interprocess=interprocess,
-                    external=external,
-                )
+            if _platform() == "iluvatar":
+                # Corex events carry a device timestamp, so timing is measured
+                # on the queue rather than read from the host clock -- the same
+                # reason the MPS arm above takes this path.
+                from torch_fl.accelerator.iluvatar.ilu_stream import IluEvent
+
+                obj = object.__new__(cls)
+                obj._event = IluEvent(**host_timed)
+                return obj
+            return _HostTimedEvent(**host_timed)
+        if not hasattr(torch._C, "_cuda_getCurrentStream"):
+            # CPU torch wheel over a real CUDA runtime: torch.cuda.Event is the
+            # wheel's dummy base class and no C++ CUDA event is reachable, so the
+            # host-clock event is the only thing left to time with.
+            return _HostTimedEvent(
+                enable_timing=enable_timing,
+                blocking=blocking,
+                interprocess=interprocess,
+                external=external,
+            )
         return super().__new__(
             cls,
             enable_timing=enable_timing,
@@ -518,17 +555,13 @@ class Event(torch.cuda.Event):
         if hasattr(self, "_event"):
             native = getattr(stream, "_stream", stream)
             return self._event.record(native)
-        if stream is None:
-            stream = _real_current_stream()
-        return super().record(stream)
+        return super().record(_streams.cuda_event_stream(stream))
 
     def wait(self, stream=None):
         if hasattr(self, "_event"):
             native = getattr(stream, "_stream", stream)
             return self._event.wait(native)
-        if stream is None:
-            stream = _real_current_stream()
-        return super().wait(stream)
+        return super().wait(_streams.cuda_event_stream(stream))
 
     def synchronize(self):
         if hasattr(self, "_event"):
@@ -548,79 +581,50 @@ class Event(torch.cuda.Event):
 
 
 def current_stream(device=None):
-    """Return the currently selected stream for the given device.
-
-    Returns a real ``torch.cuda.Stream`` (bypassing the boxing shim on
-    ``torch.cuda.current_stream``) so it is usable for event record/wait and
-    stream ordering, not just triton launch.
-    """
+    """Return a snapshot of the selected stream for the given device."""
     return _real_current_stream(device)
 
 
-@contextlib.contextmanager
 def stream(s):
-    """Context-manager that selects a given stream.
-
-    Reimplemented instead of delegating to ``torch.cuda.stream`` because the
-    latter saves/restores via ``torch.cuda.current_stream``, which boxing
-    replaces with a non-Stream shim (no ``.device``) -> AttributeError. We
-    save/restore the real stream through ``_cuda_setStream`` directly.
-    """
-    if s is None:
-        yield
-        return
-
-    # On native runtimes with no CUDA, switch the thread-local stream registry.
-    if not hasattr(torch._C, "_cuda_setStream"):
-        native = getattr(s, "_stream", s)
-        if _platform() == "gcu":
-            from torch_fl.accelerator.gcu.tops_stream import TopsStream
-
-            native_type = TopsStream
-        else:
-            from torch_fl.accelerator.ascend.acl_stream import AclStream
-
-            native_type = AclStream
-        if isinstance(native, native_type):
-            previous = _real_current_stream(native.device_index)
-            native.set_current()
-            try:
-                yield
-            finally:
-                previous.set_current()
-            return
-        yield
-        return
-
-    # CUDA path: real stream switching via _cuda_setStream
-    prev = _real_current_stream(s.device.index)
-    torch._C._cuda_setStream(
-        stream_id=s.stream_id,
-        device_index=s.device_index,
-        device_type=s.device_type,
-    )
-    try:
-        yield
-    finally:
-        torch._C._cuda_setStream(
-            stream_id=prev.stream_id,
-            device_index=prev.device_index,
-            device_type=prev.device_type,
-        )
+    """Select a stream for the region and restore the previous stream on exit."""
+    return _streams.stream_scope(s)
 
 
 def get_amp_supported_dtype():
-    """Return list of supported dtypes for AMP (Automatic Mixed Precision).
+    """Return the supported autocast targets for the FlagOS device.
 
-    Required by torch.autocast for custom device backends.
+    Applications can explicitly select float32 for compute that combines
+    lower-precision model weights with float32 inputs.
     """
-    return [torch.float16, torch.bfloat16]
+    return [torch.float16, torch.bfloat16, torch.float32]
 
 
 class _DeviceProperties:
     """Minimal device properties object for compiler/runtime compatibility."""
 
     def __init__(self, device_id):
+        if _platform() == "tsingmicro":
+            # The TX runtime exposes no device-properties query at all -- the
+            # only tx* calls reachable from Python are device count/get/set,
+            # synchronize, malloc/free and the stream/event set -- so these are
+            # constants, matching the ones FlagGems' own tsingmicro descriptor
+            # reports (`_tsingmicro.get_device_properties`). Falling through to
+            # the Ascend arm below would name the device "Ascend NPU {id}" and
+            # report its AICore count as multi_processor_count, which inductor
+            # uses for its reduction-split heuristics and for its cache key.
+            self.name = "TX81"
+            self.multi_processor_count = 16
+            self.total_memory = 64 * 1024**3
+            self.major = 8
+            self.minor = 1
+            self.gcnArchName = self.name
+            self.warp_size = 16
+            self.L2_cache_size = 3 * 1024 * 1024
+            self.max_threads_per_multi_processor = 2048
+            self.regs_per_multiprocessor = 65536
+            self.shared_memory_per_multiprocessor = 0
+            return
+
         get_musa_properties = getattr(_C, "_get_musa_device_properties", None)
         if get_musa_properties is not None:
             props = get_musa_properties(device_id)
@@ -649,17 +653,80 @@ class _DeviceProperties:
             )
             return
 
-        # Ascend analogue: use the AICore count reported by triton-ascend.
-        self.name = f"Ascend NPU {device_id}"
+        # Iluvatar corex ships a complete cuda_runtime.h, so the same fields come
+        # from cudaGetDeviceProperties. It is not the MUSA getter because that one
+        # is compiled only into a MUSA build; the dict shape is deliberately the
+        # same.
+        get_ilu_properties = getattr(_C, "_get_iluvatar_device_properties", None)
+        if get_ilu_properties is not None:
+            props = get_ilu_properties(device_id)
+            self.name = props["name"]
+            self.multi_processor_count = props["multi_processor_count"]
+            self.total_memory = props["total_memory"]
+            self.major = props["major"]
+            self.minor = props["minor"]
+            # Same reason as the MUSA arm above: Inductor's cache fingerprint
+            # reads gcnArchName whenever torch.version.cuda is None, which is
+            # every CPU-torch build.
+            self.gcnArchName = self.name
+            self.warp_size = props.get("warp_size", 32)
+            self.L2_cache_size = props.get("l2_cache_size", 0)
+            self.max_threads_per_multi_processor = props.get(
+                "max_threads_per_multi_processor", 1024
+            )
+            self.regs_per_multiprocessor = props.get("regs_per_block", 65536)
+            self.shared_memory_per_multiprocessor = props.get(
+                "shared_memory_per_multiprocessor", 0
+            )
+            return
+
+        # Kunlunxin: the XPU runtime has no per-device property struct, only the
+        # individual xpu_device_get_attr queries the binding wraps. The XPU
+        # reports no compute-capability pair at all, and nothing downstream asks
+        # it for one -- FlagOSDeviceInterface reads the arch FlagTree's XPU
+        # backend compiles for (_kunlunxin_arch) instead -- so major/minor stay
+        # the CUDA-shaped sentinels torch.utils._triton's probes expect.
+        get_kunlunxin_properties = getattr(_C, "_get_kunlunxin_device_properties", None)
+        if get_kunlunxin_properties is not None:
+            props = get_kunlunxin_properties(device_id)
+            self.name = props["name"]
+            self.multi_processor_count = props["multi_processor_count"]
+            self.total_memory = props["total_memory"]
+            self.major = 8
+            self.minor = 0
+            # Inductor sizes its benchmarking L2 flush buffer from this field;
+            # a zero leaves it empty. The binding reports the on-die L3, the
+            # only cache capacity the XPU SDK exposes.
+            self.L2_cache_size = props.get("l2_cache_size", 0)
+            self.gcnArchName = self.name
+            return
+
+        if _platform() == "gcu":
+            from ..accelerator.enflame._device import get_device_name
+
+            self.name = get_device_name(device_id)
+        else:
+            self.name = f"Ascend NPU {device_id}"
+        # Preserve the existing core-count and capability defaults on backends
+        # that do not yet supply the full compiler-facing property set.
         self.multi_processor_count = _aicore_count()
-        self.total_memory = _C._memory_reserved(device_id)
+        self.total_memory = mem_get_info(device_id)[1]
         # CUDA-style sentinels required by torch.utils._triton probes.
         self.major = 8
         self.minor = 0
 
+        # Inductor's cache key reads the device name from `gcnArchName` whenever
+        # `torch.version.cuda` is None (codecache.py CacheBase.get_system), which
+        # is the case for the CPU torch wheel these backends run on -- upstream
+        # only reaches that branch on ROCm, where the field exists. Without it
+        # every compile_fx dies with AttributeError while hashing the graph.
+        # The value is used purely as a string in that hash, so the device name
+        # is the honest answer.
+        self.gcnArchName = self.name
+
 
 def _aicore_count(_cache=[]):
-    """AICore count for this chip, queried once from triton-ascend."""
+    """AICore count for this chip, queried once from the Ascend Triton backend."""
     if not _cache:
         try:
             from triton.backends.ascend.driver import NPUUtils
@@ -670,15 +737,103 @@ def _aicore_count(_cache=[]):
     return _cache[0]
 
 
+def _device_index(device):
+    """Resolve a device spec to an index, accepting what `torch.cuda` accepts.
+
+    `get_device_properties` is published as `torch.cuda.get_device_properties`
+    (and as `torch.musa`/`torch.npu`), so callers pass every form the CUDA
+    function documents: an index, a `torch.device`, a `"cuda:1"`/`"musa"` style
+    string, or nothing at all for the current device. FlagGems adds a fifth, its
+    own duck-typed device descriptor, and reaches the string form through
+    `flag_gems.ops.cumsum`'s module-level `device = device.name`.
+
+    Only the index matters here: the flagos backend has a single device type, so
+    the type portion of the spec carries no information beyond "not the CPU".
+    """
+    if device is None:
+        return current_device()
+    if isinstance(device, torch.device):
+        return current_device() if device.index is None else device.index
+    if isinstance(device, str):
+        # "flagos", "musa", "cuda", "flagos:1" -- only the suffix is meaningful.
+        return int(device.rpartition(":")[2]) if ":" in device else current_device()
+    if isinstance(device, int):
+        return device
+    # FlagGems' DeviceDetector and similar duck-typed specs.
+    index = getattr(device, "index", None)
+    if index is not None:
+        return int(index)
+    raise TypeError(
+        f"get_device_properties expects an int, str, torch.device or None, "
+        f"but got {type(device).__name__}"
+    )
+
+
 def get_device_properties(device=None):
     """Return device properties for the given device.
 
     Args:
-        device (int or None): device index, or None for current device.
+        device: device index, `torch.device`, `"<type>[:<index>]"` string, or
+            None for the current device. Matches `torch.cuda.get_device_properties`.
     """
-    if device is None:
-        device = current_device()
-    return _DeviceProperties(device)
+    return _get_device_properties(_device_index(device))
+
+
+@torch.compiler.assume_constant_result
+def _get_device_properties(index: int):
+    if build_info().vendor == "nvidia":
+        from ..accelerator.nvidia._cuda_compat import _get_props
+
+        return _get_props(index)
+    return _DeviceProperties(index)
+
+
+def _utils_get_device_index(device, optional=False, allow_cpu=False):
+    """`torch.cuda._utils._get_device_index`, for the privateuse1 device module.
+
+    This exists for one caller that is not ours.
+    `torch.serialization._validate_device` resolves a `map_location` by asking
+    the device module for `_utils._get_device_index`, and its docstring names
+    that attribute as the contract a privateuse1 backend has to implement. With
+    no `_utils` it takes an `else` branch that calls `torch.device(location)`
+    directly, so `map_location="cuda:3"` deserializes onto a **cuda** device
+    rather than onto flagos -- which on a CPU-only torch is not a device at all,
+    and on a boxing build is the wrong one. Most of the ecosystem checkpoints
+    with `map_location="cuda"`, so the CUDA spellings are the ones that matter
+    (issue #531).
+
+    `_device_index` already accepts every form the CUDA function documents,
+    including the `"cuda:1"` string, and returns only the index -- which is the
+    whole answer here, because flagos has a single device type. The two flags
+    are the CUDA signature's, honoured rather than ignored: `allow_cpu` lets a
+    caller pass `"cpu"` and get -1, and `optional` is what `None` means. A
+    non-optional `None` is an error in the CUDA function and stays one here.
+    """
+    if allow_cpu:
+        if isinstance(device, str):
+            device = torch.device(device)
+        if isinstance(device, torch.device) and device.type == "cpu":
+            return -1
+    if device is None and not optional:
+        raise ValueError(
+            "_get_device_index: `device` is None and `optional` is False; pass a "
+            "device index, a torch.device, a '<type>[:<index>]' string, or set "
+            "optional=True to mean the current device"
+        )
+    return _device_index(device)
+
+
+#: The submodule `torch.serialization._validate_device` looks for. Built here
+#: rather than shipped as a `torch_fl/flagos/_utils.py` file because it is one
+#: function and it has to be an attribute of the registered device module --
+#: a real submodule would also be importable as `torch_fl.flagos._utils`, which
+#: would advertise a second, unowned entry point to the same shim.
+_utils = types.ModuleType(f"{__name__}._utils")
+_utils.__doc__ = (
+    "The privateuse1 device-module hook torch.serialization._validate_device "
+    "reads. See _utils_get_device_index."
+)
+_utils._get_device_index = _utils_get_device_index
 
 
 __all__ = [
@@ -706,6 +861,20 @@ __all__ = [
     "memory_stats",
     "memory_allocated",
     "memory_reserved",
+    "mem_get_info",
     "reset_peak_memory_stats",
     "get_device_properties",
+    "_utils",
 ]
+
+# Kunlunxin's Triton backend inherits GPUDriver's torch.cuda stream accessor,
+# which cannot exist on the CPU-torch wheel that backend runs on, so its first
+# kernel launch dies in torch.cuda._lazy_init. Bound here, at import, rather
+# than in _lazy_init: torch_fl's device init is itself lazy and nothing in the
+# eager FlagGems path is guaranteed to have triggered it before the first
+# kernel, while this only needs the module objects. See the function for the
+# mechanism and the measurement.
+# The launcher needs this before it is dlopen'd, and it is dlopen'd on the
+# first kernel -- so it has to happen here, not inside a kernel path.
+_triton_compat.preload_kunlunxin_runtime(_platform())
+_triton_compat.bind_kunlunxin_stream(_platform(), sys.modules[__name__])

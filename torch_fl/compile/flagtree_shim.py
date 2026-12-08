@@ -16,10 +16,12 @@
 FlagTree detection and vendor-runtime wiring for torch.compile.
 
 FlagTree is a Triton fork that substitutes itself for Triton *at install time*:
-its wheel is named ``flagtree``, but the module it installs is ``triton``, and
-installing it uninstalls the official ``triton``. So inductor's own
+its wheel can be named ``flagtree`` or ``flagtree_metax``, and the module it
+installs is ``triton``. So Inductor's own
 ``import triton`` already resolves to FlagTree once it is installed, and nothing
-here needs to patch ``sys.modules`` -- there is no ``flagtree`` module to import.
+here needs to patch ``sys.modules``. Newer wheels also ship a ``flagtree``
+package, but it is the FlagPrism debugger/profiler host rather than the
+compiler, so importing it is never how you reach FlagTree.
 
 Most of this module therefore only *reports* which Triton is active, so that
 FLAGOS_USE_FLAGTREE=1 can assert FlagTree is really in use instead of silently
@@ -35,37 +37,48 @@ the same stream the native mudnn kernels use.
 
 import importlib.metadata
 import importlib.util
+from pathlib import Path
 from typing import Any, Optional, Tuple
 
 
-# FlagTree-only module. Present regardless of which vendor backend was built,
-# unlike triton._flagtree_backend.FLAGTREE_BACKEND, which is the empty string on
-# nvidia/amd because upstream tells you not to set FLAGTREE_BACKEND for those.
-_FLAGTREE_MARKER = "triton._flagtree_spec"
+_FLAGTREE_MARKERS = ("triton._flagtree_spec", "triton.flagtree_spec")
+_FLAGTREE_DISTRIBUTIONS = ("flagtree", "flagtree-metax")
 
 
 def is_flagtree_active() -> bool:
     """Whether the importable ``triton`` is FlagTree rather than stock Triton.
 
-    Newer FlagTree releases carry ``triton._flagtree_spec``. The MThreads 3.1
-    wheel predates that marker but still publishes the ``flagtree`` distribution,
-    so use package metadata as a compatibility fallback and verify that the
-    distribution owns the active ``triton`` package path.
+    Check the marker in the active Triton package. Markerless wheels can
+    identify themselves through the installed distribution's file list.
     """
-    try:
-        if importlib.util.find_spec(_FLAGTREE_MARKER) is not None:
-            return True
-    except (ImportError, ValueError):
-        pass
+    for marker in _FLAGTREE_MARKERS:
+        try:
+            if importlib.util.find_spec(marker) is not None:
+                return True
+        except (ImportError, ValueError):
+            continue
 
     try:
         import triton
-
-        distribution = importlib.metadata.distribution("flagtree")
-        root = str(distribution.locate_file("triton"))
-        return any(str(path).startswith(root) for path in triton.__path__)
-    except (ImportError, importlib.metadata.PackageNotFoundError, ValueError):
+    except (ImportError, ValueError):
         return False
+
+    origin = getattr(triton, "__file__", None)
+    if origin is None:
+        return False
+    active = Path(origin).resolve()
+    for name in _FLAGTREE_DISTRIBUTIONS:
+        try:
+            files = importlib.metadata.files(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        if any(
+            path.parts == ("triton", "__init__.py")
+            and Path(path.locate()).resolve() == active
+            for path in files or ()
+        ):
+            return True
+    return False
 
 
 def flagtree_backend() -> Optional[str]:
@@ -110,13 +123,9 @@ def require_flagtree() -> None:
         return
 
     raise RuntimeError(
-        "FLAGOS_USE_FLAGTREE=1 but the active 'triton' module is stock Triton, "
-        "not FlagTree. FlagTree replaces triton at install time; it is not "
-        "something this process can switch on. Build it from source "
-        "(https://github.com/flagos-ai/FlagTree) -- there is no 'flagtree' "
-        "package on PyPI, and 'import flagtree' never works because the module "
-        "it installs is named 'triton'. Unset FLAGOS_USE_FLAGTREE to compile "
-        "with stock Triton instead."
+        "FLAGOS_USE_FLAGTREE=1 but the active 'triton' module is not FlagTree. "
+        "Install the published FlagTree wheel for this platform, or unset "
+        "FLAGOS_USE_FLAGTREE to compile with stock Triton."
     )
 
 
@@ -145,17 +154,19 @@ def get_musa_device_capability(device: Any = None) -> Tuple[int, int]:
     return props.major, props.minor
 
 
-def get_musa_current_raw_stream(device: Any = None) -> int:
-    """The ``musaStream_t`` handle kernels must be launched on.
+def _get_raw_stream(device: Any = None) -> int:
+    from torch_fl.flagos._streams import get_raw_stream
 
-    This is the same handle the native mudnn kernels submit to, which is what
-    makes a compiled kernel ordered against eager MUSA work without an explicit
-    synchronize between them. Also the import target of the raw-stream line
-    inductor writes into generated code (see ``inductor_codegen.py``).
-    """
-    from torch_fl import _C
+    return get_raw_stream(device)
 
-    return _C._get_musa_current_raw_stream(_musa_device_index(device))
+
+# Keep the imports in existing generated Inductor wrappers valid.
+get_musa_current_raw_stream = _get_raw_stream
+get_gcu_current_raw_stream = _get_raw_stream
+get_kunlunxin_current_raw_stream = _get_raw_stream
+get_iluvatar_current_raw_stream = _get_raw_stream
+get_cambricon_current_raw_stream = _get_raw_stream
+get_tsingmicro_current_raw_stream = _get_raw_stream
 
 
 _musa_driver_bound = False

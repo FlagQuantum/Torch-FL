@@ -1,0 +1,760 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The one integration test manifest.
+#
+# It lives beside `.github/configs/` rather than in it on purpose: every
+# `*.yml` in that directory is a platform to schedule, because the platform
+# list is read from the directory (ci.yml's Discover platforms step, and
+# generate_matrix.py). A second kind of file in there was discovered as a
+# platform named after it and scheduled a hardware job for a manifest --
+# which is what this file's first CI run did.
+#
+# Every group the integration pipeline runs is defined here, once, in one
+# order. A platform's `.github/configs/<platform>.yml` no longer carries a step
+# list at all: it carries the data a step needs (its device expectations, its
+# environment, its image, its mount) and this manifest is composed against it.
+#
+# A step that is one step for every platform is written once with no
+# `platforms:` key, and that is the target shape: eight per-platform step lists
+# made a step that only one platform ran look like a step every platform ran.
+# A step that still differs is written as several entries sharing one `id` and
+# one `name`, each carrying the `platforms:` it applies to, with the reason it
+# exists in a comment above it. Those variants are the measure of how far the
+# platforms still diverge, and they are the thing to delete: the entries for
+# one id must cover every platform, so a platform can only lose a step by
+# having it fall out of this file entirely, which is a change every reader
+# sees.
+#
+# `id` is the identity a step keeps across its variants; `name` is what the
+# runner prints and what a failing group is reported as. Both are the same for
+# every variant of an id on purpose: `Run MUSA dispatch tests` and `Run Ascend
+# backend operator tests` are the same group of tests, selected differently per
+# platform, and a name that says which platform it is running on hides exactly
+# the divergence this file is meant to expose.
+#
+# Where a group is byte-identical on every platform and only its *background*
+# differs, that background is a comment here rather than a variant: the point
+# of the shared groups is that the conf file, the conftest platform gate and
+# the capability tables decide what each platform's cases assert.
+#
+# The composer (.github/scripts/compose_integration_manifest.py) expands this
+# file plus one platform config into the `integration_tests` JSON that
+# run_integration_tests.py executes. tests/unit/test_integration_manifest.py
+# holds the invariants: the variants of an id are adjacent and cover disjoint
+# platform sets, every platform named here has a config, the composed order
+# always follows this file, and the ids that do not run everywhere yet are
+# exactly the recorded list in that test.
+#
+# `{{display_name}}` is the one substitution the composer performs, from the
+# platform config. Everything else that looks like a variable -- $MODEL_PATH,
+# ${ASCEND_MSPTI_PRELOAD}, $GITHUB_WORKSPACE -- is left for the shell or the
+# environment on the hardware runner, and is not the composer's to resolve.
+#
+steps:
+  # The environment the wheel landed in, asserted against the expectations the
+  # platform config states in its `environment_check` block, which the composer
+  # hands to this step as JSON in FLAGOS_ENVIRONMENT_CHECK. One step for all
+  # configured platforms, reading
+  #
+  #   torch_version_prefix / torch_version_base   the stock torch it links
+  #   cuda_version                                torch.version.cuda, or null
+  #   torch_path_prefix / torch_path_forbidden    where torch must (not) live
+  #   require_package_files / forbid_package_files  vendor bundles in the wheel
+  #   require_build_kernels / forbid_build_kernels  kernel sets in the build record
+  #   flagos_devices / cuda_devices               {at_least|more_than|exactly: N}
+  #   cuda_available                              torch.cuda must see devices
+  #   triton_backend / flaggems_vendor            the vendor the stack resolves
+  #   require_imports                             modules that must import
+  #   torch_musa_shim_only                        the vendor package must not leak
+  #   flagtree                                    the FlagTree build, as a nested map
+  #   model_dir                                   MODEL_PATH must be a mount carrying
+  #                                               a valid config.json model_type
+  #
+  # The vocabulary is documented on the script, not repeated per platform: what
+  # a platform states is a value, and why it states it is in that platform's
+  # config beside it.
+  - id: environment
+    name: Check isolated {{display_name}} environment
+    command: cd "$GITHUB_WORKSPACE" && python .github/scripts/check_platform_environment.py
+    environment_from_config:
+      environment_check: FLAGOS_ENVIRONMENT_CHECK
+
+  # The independent Iluvatar runtime must keep the official CPU torch core.
+  # Audit mapped core libraries, ELF dependencies and the BI-V150 Triton target
+  # before the shared operator suites, then launch a Triton add probe.
+  - id: iluvatar_runtime
+    name: Check Iluvatar CPU core and runtime
+    platforms: [iluvatar]
+    command: cd "$GITHUB_WORKSPACE" && python .github/scripts/verify_iluvatar.py --runtime
+
+  - id: autoload_contract
+    name: Backend autoload contract
+    command: python -m pytest tests/unit/test_startup_subprocess.py -v --tb=short
+
+  # Keep device-index and restoration coverage on the installed wheel.
+  - id: multi_device_contracts
+    name: Multi-device contracts
+    platforms: [hygon, metax, nvidia, thead]
+    command: python -m pytest tests/integration/ -m "multi_device" -v -s --tb=short
+
+  # The MUSA runtime preflight. It is deliberately a required check rather than
+  # a capability skip, and it runs before the suites it gates so a broken
+  # MThreads stack is reported as one missing runtime instead of as every hybrid
+  # and compile case failing for its own reason.
+  #
+  # It asserts what the other MUSA groups otherwise assume and turn into an
+  # optional-dependency skip: that this wheel was built with the FlagGems
+  # kernels, that the installed triton is the FlagTree build carrying the
+  # "mthreads" backend (matched against the flagtree distribution's own triton
+  # directory, so a stock triton shadowing it fails here), that flag_gems'
+  # vendor is mthreads, and that FlagTree binds to torch_fl at a musa compile
+  # target. Missing dependencies raise rather than skip, which is the point: a
+  # green run of this group is evidence the suites below measured something.
+  - id: musa_runtime
+    name: Check MUSA FlagTree and FlagGems runtime
+    platforms: [mthreads]
+    command: >-
+      python -m pytest tests/integration/test_musa_runtime.py
+      -v -s --tb=short
+
+  # Issue #409: the remaining top-level files no manifest selected. They are
+  # single-device suites, so the multi_device sweep above does not reach them,
+  # and they are named here rather than selected by marker for the reason
+  # test_factory_ops.py is: each would need a marker invented for it, and a
+  # marker that exists only to be selected proves nothing about the file.
+  - id: portable_top_level_contracts
+    name: Portable top-level contracts
+    command: >-
+      python -m pytest tests/integration/test_clone_dispatch_case.py
+      tests/integration/test_dtype_coverage.py tests/integration/test_ops.py
+      -v -s --tb=short
+
+  # The vendor-backend group: eight selections for nine platforms today.
+  #
+  # The marker expression is the platform's because the marker a test carries is
+  # the backend it asserts a route to, and the conftest platform gate skips the
+  # other backends' markers per platform -- so collapsing these into one
+  # expression is what makes "one chip tests it, every chip tests it" true here.
+  # `and not flaggems` keeps the vendor/FlagGems split on every platform:
+  # flaggems-marked cases are measured by the group below, not here (no switch
+  # exists any more to skip them -- see tests/integration/ops/conftest.py).
+
+  # Portable operator tests previously selected by the extra CUDA-ABI jobs.
+  - id: vendor_ops
+    name: Run operator tests (ordinary wheel)
+    platforms: [nvidia, metax, thead]
+    command: >-
+      python -m pytest tests/integration/ops/
+      -m "main_ops and not flaggems and not flaggems_python and not flaggems_cpp"
+      -v -s --tb=short
+
+  # The ordinary Hygon baseline has known gaps in complex dtype support
+  # and in-place updates to batch-norm running statistics.
+  - id: vendor_ops
+    name: Run operator tests (main ops)
+    platforms: [hygon]
+    command: >-
+      python -m pytest tests/integration/ops/
+      -m "(dcu or main_ops) and not flaggems and not flaggems_python and not flaggems_cpp"
+      -k "not test_zeros_keeps_complex_dtype
+      and not test_abs_of_complex_is_real_and_correct
+      and not test_ones_and_fill_keep_complex_dtype
+      and not test_complex_escape_leaves_the_float_route_alone
+      and not test_running_statistics_are_updated_in_place"
+      -v -s --tb=short
+
+  # GCU: issue #409. `gcu` is in the accepting half because the sweep required
+  # `anyplatform` or `main_ops`, so a test whose only selecting mark is `gcu` --
+  # the whole of ops/test_gcu_sdpa_mask.py -- was collected by this job and then
+  # deselected. This is marker selection, not a file allowlist: the earlier
+  # nine-file list was a bring-up scaffold, and pinning an allowlist hides every
+  # operator added after it.
+  - id: vendor_ops
+    name: Run operator tests (vendor backend, main ops)
+    platforms: [enflame]
+    command: >-
+      python -m pytest tests/integration/ops/
+      -m "(anyplatform or main_ops or gcu) and not flaggems and not flaggems_python and not flaggems_cpp"
+      -v -s --tb=short
+
+  # test_flaggems_device_name.py is ignored because this image's flagtree XPU
+  # stack cannot import flag_gems at all: its XPU TLE backend raises
+  # NotImplementedError for `tle.device_mesh`, which pytest.importorskip does not
+  # catch. The vendor/FlagGems group split stays enforced on the platforms where
+  # FlagGems runs.
+  - id: vendor_ops
+    name: Run operator tests (vendor backend, main ops)
+    platforms: [kunlunxin]
+    command: >-
+      python -m pytest tests/integration/ops/
+      -m "(anyplatform or main_ops) and not flaggems and not flaggems_python and not flaggems_cpp"
+      --ignore=tests/integration/ops/test_flaggems_device_name.py
+      -v -s --tb=short
+
+  # MUSA is marker selection, not a file allowlist: the generic per-op dispatch
+  # files carry @pytest.mark.anyplatform, and the platform gate skips the
+  # cuda/metax/ascend/dcu/flaggems_python-marked cases, so this selects the
+  # anyplatform/main_ops subset that routes to the native mudnn backend.
+  #
+  # test_rng_dispatch.py is ignored here even though its cases would otherwise be
+  # collected: it has its own group below, where a murand failure is isolated and
+  # --tb=line capped, and murand's seed-source/multi-device generator path is
+  # broken on this runner (err 700), where the first failure poisons the MUSA
+  # context for the rest of the session and inflates the group from ~1 real
+  # failure to ~80 collateral ones. Restore the ignore only once that is fixed.
+  #
+  # This group used to deselect test_mm_still_runs[dtype3] for a float64 mm gap
+  # attributed to "mudnn GEMM has no double-precision path". The attribution was
+  # wrong: float64 mm here routes to FlagGems, not to mudnn, and the case passes
+  # on S5000 on the unmodified tree as well.
+  - id: vendor_ops
+    name: Run operator tests (vendor backend, main ops)
+    platforms: [mthreads]
+    command: >-
+      python -m pytest tests/integration/ops/
+      --ignore=tests/integration/ops/test_rng_dispatch.py
+      -m "(anyplatform or main_ops) and not flaggems and not flaggems_python and not flaggems_cpp and not ascend and not metax and not dcu and not gcu and not ppu"
+      -v -s --tb=short
+
+  # Iluvatar has native vendor and FlagGems routes.
+  # Select portable/native tests through markers; the conftest platform gate
+  # handles backend assertions. FlagGems has its own group below.
+  - id: vendor_ops
+    name: Run operator tests (vendor backend, main ops)
+    platforms: [iluvatar]
+    command: >-
+      python -m pytest tests/integration/ops/
+      -m "(anyplatform or main_ops) and not flaggems and not flaggems_python and not flaggems_cpp"
+      -v -s --tb=short
+
+  # Ascend runs the suites authored for the pure ACLNN backend. Native Source
+  # Host conformance uses a dedicated group with explicit FlagGems routes.
+  - id: vendor_ops
+    name: Run operator tests (vendor backend, main ops)
+    platforms: [ascend]
+    command: >-
+      python -m pytest tests/integration/ops/
+      -m "ascend and not native_source_host" -v -s --tb=short
+
+  - id: reference_ops
+    name: Compare representative operators with CPU
+    platforms: [nvidia, metax, hygon, thead]
+    command: python -m pytest tests/integration/ops/test_reference_ops.py -v --tb=short
+
+  # The FlagGems runtime-path group, byte-identical on every platform: it
+  # measures the @pytest.mark.flaggems cases, each of which asserts the conf's
+  # own route (through tests/integration/ops/backend_conf.py:routed_backend)
+  # rather than a hard-coded backend name, and skips itself where this conf keeps
+  # the op on a vendor kernel or hands it to cpu_fallback.
+  #
+  # That is what makes one command enough for eight platforms with eight
+  # different routing decisions: GCU is FlagGems-first by construction, MetaX
+  # routes six of its thirteen cases to FlagGems and pins mm/bmm to the vendor
+  # kernel (FlagGems issue #6225), Kunlunxin routes nothing through FlagGems yet
+  # so every case skips, MUSA routes 466 of its 2037 ops to the Python path, and
+  # this is also where test_musa_flaggems_device.py lands -- the MUSA hardware
+  # behaviour of the route, which cannot be restated generically.
+  #
+  # Measured on the eight-device C550 host on 2026-09-15: 13 passed, 1206
+  # deselected, 1 xpassed in 251s.
+  - id: flaggems_ops
+    name: Run operator tests (FlagGems runtime path, main ops)
+    platforms: &without_ascend [apple, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, thead]
+    command: &flaggems_ops >-
+      python -m pytest tests/integration/ops/ -m "flaggems and main_ops"
+      -v -s --tb=short
+  # The installed Native Host wheel can serve the checked-in FlagGems routes
+  # even when its generated default selects ACLNN. Cover those routes here.
+  - id: flaggems_ops
+    name: Run operator tests (FlagGems runtime path, main ops)
+    platforms: [ascend]
+    command: *flaggems_ops
+    min_passed: 18
+    environment: &ascend_flaggems_routes
+      FLAGOS_BACKEND_CONFIG: ${GITHUB_WORKSPACE}/torch_fl/configs/backends_ascend.conf
+
+  # The sibling of the group above, and the one marker in this suite that no
+  # group selected: every `vendor_ops` variant spells `not flaggems_python`, so
+  # the 27 `@pytest.mark.flaggems_python` cases were collected by nothing on any
+  # platform. They are the per-op override contract -- `FLAGOS_OP_<op>=
+  # flaggems_python` must move that one op to the FlagGems Python path and say so
+  # in the dispatch log -- which is the only coverage of the override reaching a
+  # specific op rather than the route the conf already chose.
+  #
+  # Every platform runs the same command. Cases use override_is_logged() to
+  # check whether the wheel can select a FlagGems override for the operator.
+  # NLL forward and backward also check the configured vendor route when the
+  # override is unavailable.
+  #
+  # Each case spawns a subprocess that imports torch_fl, so the group is sized
+  # like `flaggems_ops` rather than like a kernel sweep.
+  - id: flaggems_python_override
+    name: Run operator tests (FlagGems per-op override)
+    platforms: *without_ascend
+    command: &flaggems_python_override >-
+      python -m pytest tests/integration/ops/ -m "flaggems_python"
+      -v -s --tb=short
+  - id: flaggems_python_override
+    name: Run operator tests (FlagGems per-op override)
+    platforms: [ascend]
+    command: *flaggems_python_override
+    min_passed: 22
+    environment: *ascend_flaggems_routes
+
+  # Native host generation uses the CPU-Torch NVIDIA build.
+  # Keep these cases explicit: the main_ops selections do not select them.
+  - id: nvidia_host_programs
+    name: Native FlagGems host programs and metadata views
+    platforms: [nvidia]
+    min_passed: 53
+    command: >-
+      python -m pytest tests/integration/ops/test_nvidia_host_program.py
+      tests/integration/ops/test_nvidia_metadata_views.py -v -s --tb=short
+
+  # The profiler route regression requires the NVIDIA device.
+  - id: cuda_flaggems_mul
+    name: CUDA FlagGems multiplication route regression
+    platforms: [nvidia]
+    profiles: [nightly]
+    min_passed: 5
+    command: python -m pytest tests/integration/ops/test_flaggems_mul_route.py -v -s --tb=short
+
+  # The MUSA hybrid group is a file, not a marker: the MUSA vendor sweep above
+  # deselects `-m flaggems`, and ops/test_musa_flaggems.py is the MUSA hardware
+  # behaviour of that route rather than one more generically-selected case. It
+  # asserts the Python entry points the generated dispatch actually calls
+  # (patching the package-level `flag_gems.<fn>` name the codegen freezes), the
+  # native/FlagGems RNG reservations, and the float64 mm tune-space boundary.
+  #
+  # It deliberately does not call flag_gems.enable(): torch_fl already routes
+  # each overload through its generated C++ kernels, and global FlagGems
+  # registration both bypasses that dispatcher and registers lift_fresh, whose
+  # vendor-device check rejects flagos tensors. The file skips itself when the
+  # wheel carries no FlagGems kernels or the runtime has no mthreads backend.
+  - id: musa_flaggems_hybrid
+    name: Run MUSA FlagGems hybrid tests
+    platforms: [mthreads]
+    command: >-
+      python -m pytest tests/integration/ops/test_musa_flaggems.py
+      -m musa -v -s --tb=short
+
+  # The whole RNG dispatch file, not a shrinking allowlist. Ascend is the
+  # platform whose history this encodes: upstream #70 implemented the remaining
+  # Ascend RNG overloads (normal_ / uniform_ / exponential_ / bernoulli_ /
+  # randperm / native_dropout / *_like / *.out variants, plus poisson / binomial
+  # / _standard_gamma / _sample_dirichlet via CPU round-trip), so every case in
+  # the file now passes there. On GCU and Kunlunxin the generator contract, the
+  # shared-state round trip and the integer range semantics are implemented
+  # natively, so this is a contract check rather than a gap detector.
+  # `and not flaggems` drops the flaggems-marked cases, which the group above
+  # already measures -- the multinomial case among them.
+  - id: rng
+    name: Run unified RNG tests
+    platforms: [ascend, nvidia, hygon, enflame, iluvatar, kunlunxin, metax]
+    command: >-
+      python -m pytest tests/integration/ops/test_rng_dispatch.py
+      -m "main_ops and not flaggems" -v -s --tb=short
+
+  # MUSA excludes four classes it cannot run yet, because the runner's murand
+  # (vendor RNG library) is broken: murandGenerateUniform/Normal fail with
+  # LAUNCH_FAILURE and randperm returns garbage (err 700), while single-device
+  # reproducibility is healthy. docs/vendors/musa/installation.md recorded the
+  # suite passing on S5000 on 2026-08-17, so this is a driver/toolkit/image
+  # regression on this runner, not a torch_fl defect. The -k deselects the four
+  # classes that exercise murand's seed-source / multi-device / distribution /
+  # dropout paths -- 37 items, 25 of them real failures -- while the 80-item
+  # TestRngReproducible still runs and stays green. Drop the -k line once murand
+  # is fixed; --tb=line stays to cap any future randperm assert diff.
+  - id: rng
+    name: Run unified RNG tests
+    platforms: [mthreads]
+    command: >-
+      python -m pytest tests/integration/ops/test_rng_dispatch.py
+      -m "main_ops and not flaggems"
+      -k "not TestRngSeedSource and not TestRngMultiDevice and not TestRngDistribution and not TestRngDropout"
+      -v -s --tb=line
+
+  # Measured on the eight-device C550 host on 2026-09-15: 46 passed.
+  #
+  # `test_module_to_device_migrates_parameters_in_place` computes the same
+  # linear on CPU and on the device with identical weights. On MPS (run
+  # 40165849082) the two differ by one float32 ulp -- `0.0101` printed on both
+  # sides -- which `torch.allclose` does not accept, because a result that lands
+  # near zero has an absolute tolerance scaled by the reference's own magnitude.
+  # That is the accelerator's summation order, not a torch_fl defect, and
+  # rewinding it through BLAS is not worth a per-platform allowance in a test
+  # that would then stop saying anything on the platforms where it holds. The
+  # case is deselected by marker there and runs everywhere else.
+  # `test_module_to_device_migrates_parameters_in_place` computes the same
+  # linear on CPU and on the device with identical weights. On MPS (PR run
+  # 40165849082) the two differ in the last float32 bit -- both print `0.0101`
+  # -- which `torch.allclose` rejects, because a result that lands near zero
+  # gets an absolute tolerance scaled by the reference's own magnitude. That is
+  # the accelerator's summation order, not a torch_fl defect, and winding it
+  # back through BLAS is not worth an allowance in a test that would then stop
+  # saying anything on the platforms where it holds. Deselected by name here,
+  # which keeps the file selected (see the orphan check in
+  # tests/unit/test_integration_workdir.py) and runs everywhere else.
+  - id: factory_ops
+    name: Run factory ops
+    platforms: [apple]
+    command: >-
+      python -m pytest tests/integration/test_factory_ops.py -v -s --tb=short
+      -k "not test_module_to_device_migrates_parameters_in_place"
+
+  # Measured on the eight-device C550 host on 2026-09-15: 30 passed, 7 deselected.
+  - id: factory_ops
+    name: Run factory ops
+    platforms:
+      - ascend
+      - enflame
+      - hygon
+      - iluvatar
+      - kunlunxin
+      - metax
+      - mthreads
+      - nvidia
+      - thead
+    command: python -m pytest tests/integration/test_factory_ops.py -v -s --tb=short
+
+  # Measured on the eight-device C550 host on 2026-09-15: 30 passed, 7 deselected.
+  - id: soft_lowp_matrix
+    name: Run low-precision matrix tests
+    platforms: [hygon, metax]
+    command: >-
+      python -m pytest tests/integration/ops/test_soft_lowp_gate_dispatch.py
+      -m "soft_lowp" -v -s --tb=short
+
+  # #160 measured the full suite on S60 (25 passed): both autocast dtypes, native
+  # unscale routes, `convolution_overrideable`, and the GradScaler
+  # finite/overflow paths. float64 is stored natively and computed through the
+  # CPU fallback there, which the contract's float64 cases rely on.
+  #
+  # Measured on the eight-device C550 host on 2026-09-15: 27 passed.
+  #
+  # Kunlunxin withholds this group until the FlagGems cohort is revalidated on
+  # the P800 -- no `flaggems` route is enabled in backends_kunlunxin.conf yet, the
+  # allowlist is a follow-up, and the contract ships with it; PPU has no step for
+  # it. Both are coverage gaps this file records rather than hides. See
+  # docs/vendors/kunlunxin/installation.md.
+  - id: amp_contract
+    name: Unified AMP contract
+    platforms: [ascend, nvidia, hygon, enflame, iluvatar, metax, mthreads]
+    command: python -m pytest tests/integration/test_amp_contract.py -v -m amp --tb=short
+
+  # Lazy Conjugate/Negative bits are a dispatcher-level property, so every
+  # backend owes the same materialization contract. The complex cases skip
+  # themselves when the backend cannot allocate a complex tensor at all, which
+  # leaves the negative-bit cases (real dtypes) as the enforced minimum.
+  #
+  # Measured on the eight-device C550 host on 2026-09-15: 12 passed.
+  - id: math_bits_contract
+    name: Unified math-bits contract
+    command: >-
+      python -m pytest tests/integration/test_math_bits_contract.py
+      -v -m math_bits --tb=short
+
+  # Byte-identical to every other platform's profiler step, with the platform
+  # shape carried by the capability table in tests/integration/profiler_support.py
+  # rather than by a deselect: only gpu_memset skips on MUSA/MetaX/PPU, because
+  # MUPTI and those tracers emit no memset records, while gpu_memcpy is claimed
+  # for MUSA because it is measured.
+  #
+  # MUSA measured 11 passed, 1 skipped on the MTT S5000 on 2026-08-29: the MUPTI
+  # tracer resolves device activity on this CPU 2.10 wheel, so the old note that
+  # applied GCU's CPU-only-PyTorch limitation to MUSA was wrong.
+  #
+  # PPU went from nothing to this contract: until issue #411, `ppu` fell through
+  # csrc/CMakeLists.txt's tracer selection into the unavailable implementation, so
+  # no device activity was registered and every trace carried CPU records only.
+  # Measured on a 16x PPU-ZW810E host: 10 passed, 1 skipped, 1 xpassed.
+  #
+  # All 12 cases skip on MetaX: the suite's platform table gates them on "MetaX
+  # profiler trace export is currently unstable". The group is kept so the gate is
+  # exercised and its removal is what unblocks real coverage there.
+  #
+  # GCU and Kunlunxin withhold the group, and neither is waiting on this file:
+  # GCU's TOPSPTI collects activities on S60 (229 for a three-iteration matmul
+  # loop) but none reach the profiler as device events on a CPU-only
+  # PyTorch/Kineto build, which supplies no PrivateUse1 resolver; Kunlunxin builds
+  # the unavailable_device_tracer, because the vendor's CUPTI-compatible shim
+  # instruments the CUDA dispatch key the de-boxed backend no longer uses.
+  #
+  # Ascend's extra prerequisite -- the process-start libmspti.so that CANN 9.0
+  # needs for aclrtMemcpy*/aclrtMemset* interposition, which a later dlopen cannot
+  # supply -- is attached as data to this process by the common integration
+  # runner, so no vendor detail leaks into the command and unrelated Ascend
+  # processes do not inherit CANN 9.0's unstable interposer. See
+  # docs/architecture/profiler.md.
+  #
+  # INTEGRATION_ALLOW_TEARDOWN_CRASH is the second half of that instability: the
+  # same interposer faults sporadically during interpreter teardown, after pytest
+  # has printed a complete, clean summary (first observed following a clean
+  # "2 passed, 10 skipped" summary, then SIGSEGV seconds later). The runner
+  # forgives a fatal signal only on top of such a summary -- a signal before it,
+  # or a summary reporting failures, still fails. Quoted "1": the manifest
+  # validates environment values as strings.
+  - id: profiler_contract
+    name: Unified profiler contract
+    platforms: [nvidia, hygon, iluvatar, metax, mthreads, thead]
+    command: python -m pytest tests/integration/test_profiler_contract.py -v -m profiler --tb=short
+  - id: profiler_contract
+    name: Unified profiler contract
+    platforms: [ascend]
+    command: python -m pytest tests/integration/test_profiler_contract.py -v -m profiler --tb=short
+    environment:
+      LD_PRELOAD: ${ASCEND_MSPTI_PRELOAD}
+      INTEGRATION_ALLOW_TEARDOWN_CRASH: "1"
+
+  # Iluvatar builds the CUPTI-compatible tracer against CoreX's IXPTI facade.
+  # Initial CI runs measure the contract and parity without new exclusions;
+  # a supported tracer API alone is not evidence of passing device traces.
+  #
+  # Compare trace structure with the stock CUDA baseline on the ordinary wheels.
+  - id: profiler_parity
+    name: Profiler parity test
+    platforms: [nvidia, hygon, iluvatar]
+    command: python -m pytest tests/integration/test_profiler_parity.py -v -m main_ops --tb=short
+
+  # torch.compile styles differ by platform, and the difference is the vendor
+  # Triton stack rather than the test: CUDA alone carries FlagTree, which is what
+  # makes its Triton routes compile, and it is selected by an environment variable
+  # rather than by a different command.
+  #
+  # GCU compiles through triton_gcu, and the GCU-marked tests are the regression
+  # guards for four vendor-specific defects, two of which are silent: a persistent
+  # reduction miscompiled at XBLOCK=1 (wrong values, and dim-0 reductions are
+  # mostly a backward shape, so it surfaces only as bad gradients) and an FX cache
+  # key that failed to pickle, downgrading every compile to a full recompile.
+  # Neither is visible from forward output alone, so this step has to run the
+  # backward assertions to be worth anything. Kunlunxin compiles through the
+  # flagtree XPU backend.
+  #
+  # MUSA withholds the group, and it is an image gap rather than a code one:
+  # torch.compile needs the vendor flagtree (flagtree-0.5.0+mthreads3.1, Triton
+  # 3.1, backend "mthreads"), set_env_mthreads.sh deliberately does not link one, and
+  # stock PyPI triton is not a substitute -- it ships no mthreads backend and
+  # cannot compile a MUSA kernel at all. The suite itself is green on the MTT
+  # S5000 with that runtime on PYTHONPATH (2026-08-29: 25 passed, 19 skipped, 1
+  # failed, the failure being the torch.backends entry-point case, which asserts
+  # an installed wheel and cannot hold in a build-tree run). MetaX measured 25
+  # passed, 21 skipped, 1 failed on the same entry-point case.
+  - id: torch_compile
+    name: Run torch.compile tests
+    platforms: [nvidia, iluvatar]
+    command: >-
+      FLAGOS_USE_FLAGTREE=1 python -m pytest tests/integration/test_compile.py
+      -v -s --tb=short
+  - id: torch_compile
+    name: Run torch.compile tests
+    platforms: [enflame, kunlunxin, metax]
+    command: python -m pytest tests/integration/test_compile.py -v --tb=short
+
+  # The Qwen3 smoke groups need a mounted checkpoint, which is why they are the
+  # two steps whose platform set is a mount rather than a capability. Ascend,
+  # GCU, Kunlunxin, Iluvatar and MUSA record the gap as a missing model mount
+  # rather than a missing test; DCU's inference/training are deferred until its runner
+  # has the mount and the first CI run confirms the card count.
+  #
+  # The two are listed platform by platform because they expand $MODEL_PATH and
+  # every listed platform's `integration_environment` must define it
+  # (test_every_command_variable_has_an_environment_supplier). thead used to be
+  # listed on the strength of its own checkpoint mount, which no longer exists:
+  # its `integration_environment` is empty and the group could only fail with
+  # bash's "unbound variable". Restore its `platforms` entry together with the
+  # mount.
+  - id: inference
+    name: Run inference tests
+    platforms: [nvidia]
+    command: >-
+      python -m pytest tests/integration/test_qwen3_infer.py --model "$MODEL_PATH"
+      -v -s --tb=short
+
+  - id: training
+    name: Run training tests
+    platforms: [nvidia]
+    command: >-
+      python -m pytest tests/integration/test_qwen3_train.py --model "$MODEL_PATH"
+      -v -s --tb=short
+
+  # Issue #366: the native RCCL bridge has to be inside the installed wheel. This
+  # group runs in the wheel-only workspace, so it is the completion bar stated in
+  # that issue -- an installed wheel reaches RCCL with no source checkout. It is
+  # named rather than left to a sweep because nothing else in this job touches the
+  # bridge, and a wheel that loses it fails nothing: the group falls through to
+  # host-staged gloo and keeps working. The assertions, including the one for the
+  # `PyInit` symbol that a wheel built without -DTORCH_EXTENSION_NAME=... silently
+  # gets wrong, are in the test.
+  - id: native_comm_bridge
+    name: Native comm bridge
+    platforms: [hygon]
+    command: python -m pytest tests/integration/test_comm_native_bridge.py -v -s --tb=short
+
+  - id: musa_dispatch
+    name: Run MUSA dispatch tests
+    platforms: [mthreads]
+    command: python -m pytest tests/integration/ops/test_musa_dispatch.py -m musa -v -s --tb=short
+
+  # tests/unit is a source-tree suite: its source checks read scripts/, csrc/,
+  # .github/workflows/ and the rest of torch_fl/ relative to the repository root.
+  # Start the runner in the checkout so it can find those paths. With the
+  # default Native Host wheel, it gives pytest a separate working directory
+  # that links the source tree and puts the installed wheel on the import path.
+  # UNIT_TESTS_ALLOW_TEARDOWN_CRASH forgives a fatal signal after a clean summary,
+  # the same reading INTEGRATION_ALLOW_TEARDOWN_CRASH asks for above.
+  # Shared CPU workflows own their full-file checks. These two files also
+  # contain installed-wheel checks, so retain their hardware variants here.
+  #
+  # The remaining files are startup-bound and benefit from parallel workers:
+  # each interpreter imports torch and torch_fl and then runs sub-second tests,
+  # so serial execution spent 18.7 of hygon's 58 test minutes (run 42417017937)
+  # paying that import once per file. Six workers were qualified on the
+  # two-device mask used for ordinary groups on the eight-device Hygon runner.
+  # Each test file still runs in its own process.
+  - id: unit_tests_per_file
+    name: Run unit tests (per file)
+    platforms: [hygon]
+    command: >-
+      cd "$GITHUB_WORKSPACE" && UNIT_TESTS_ALLOW_TEARDOWN_CRASH=1
+      python .github/scripts/run_unit_tests.py --timeout 300 --jobs 6
+      --exclude-shared-cpu
+      --retain tests/unit/test_startup_subprocess.py
+      --retain tests/unit/test_vendor_libtorch_overlay.py
+
+  - id: runtime_conformance
+    name: Runtime conformance (hardware-agnostic)
+    command: python -m pytest tests/integration/runtime -v -s --tb=short
+
+  # All lanes run the same FlagGems conformance suite. Ascend first checks the
+  # installed wheel's default table, then exercises the FlagGems routes that
+  # were measured on the checked-in table before Native Host became the default.
+  - id: flaggems_conformance
+    name: FlagGems conformance (hardware-agnostic)
+    platforms: *without_ascend
+    command: python -m pytest tests/integration/flaggems -v -s --tb=short
+  - id: flaggems_conformance
+    name: FlagGems conformance (hardware-agnostic)
+    platforms: [ascend]
+    min_passed: 33
+    command: >-
+      python -m pytest tests/integration/flaggems/test_flaggems_exclusions.py
+      tests/integration/flaggems/test_flaggems_route_table.py -v -s --tb=short
+      && FLAGOS_BACKEND_CONFIG="$GITHUB_WORKSPACE/torch_fl/configs/backends_ascend.conf"
+      python -m pytest tests/integration/flaggems -v -s --tb=short
+      --ignore=tests/integration/flaggems/test_flaggems_exclusions.py
+      --ignore=tests/integration/flaggems/test_flaggems_route_table.py
+
+  # MPS is the one platform whose runner is a GitHub-hosted macOS machine rather
+  # than a vendor image, and the one platform with no operator cohort to route
+  # (see NO_OPERATOR_COHORT in tests/unit/test_ci_version_pins.py). It picks up
+  # every group above that names no platform -- environment, the shared
+  # contracts and the flaggems pair included -- and adds two of its own.
+  #
+  # The first addition is the backend operator suite, the only place the native
+  # PrivateUse1 MPS kernels are executed at all. It is a new id rather than a
+  # `vendor_ops` variant because the vendor groups are file lists composed from
+  # a platform's operator cohort and MPS has none; the whole directory is
+  # selected by marker instead. `-m mps` is that marker; the tests self-skip
+  # when detect_platform() is not "mps", so a lane that provisioned the wrong
+  # accelerator would report skips rather than a false pass, which is why the
+  # environment check asserts the device count.
+  - id: backend_ops
+    name: Run {{display_name}} backend operator tests
+    platforms: [apple]
+    command: python -m pytest tests/integration/ops -m mps -v --tb=short
+
+  # The second addition is the MPS runtime contract: device and stream lookup,
+  # strided copies, events, and the documented limits of backward under the
+  # upstream stream precondition. Running it on an M-series runner exercises
+  # Metal and PyTorch's MPS stream code that an operator-only sweep cannot.
+  - id: mps_runtime
+    name: Run {{display_name}} runtime tests
+    platforms: [apple]
+    command: python -m pytest tests/integration/test_mps_runtime.py -v --tb=short
+
+  # Common native host cases select the verified installed wheel. Metal
+  # ships in the ordinary wheel and has the same evidence group.
+  - id: native_host_build
+    name: Prepare native host runtime
+    platforms: [metax, ascend, enflame, hygon, iluvatar, kunlunxin, mthreads, nvidia, thead]
+    command: cd "$GITHUB_WORKSPACE" && bash .github/scripts/build_native_hosts_ci.sh --test-install
+
+  - id: native_host_build
+    name: Prepare native host runtime
+    platforms: [apple]
+    command: cd "$GITHUB_WORKSPACE" && bash .github/scripts/build_native_hosts_ci.sh --check-installed
+
+  - id: common_regression
+    name: Common regression
+    command: python -m pytest tests/integration/common -v --tb=short
+
+  - id: nvidia_strict_tensor_composition
+    name: NVIDIA strict tensor composition
+    platforms: [nvidia]
+    min_passed: 8
+    command: >-
+      python -m pytest tests/integration/test_nvidia_strict_tensor_composition.py -v --tb=short
+
+  - id: nvidia_native_training
+    name: NVIDIA Native Host training operators
+    platforms: [nvidia]
+    min_passed: 31
+    command: >-
+      PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
+      python -m pytest tests/integration/ops/test_nvidia_training_indexing.py
+      tests/integration/test_nvidia_strict_tensor_composition.py::test_float_division_by_broadcast_long_without_cpu_fallback
+      tests/integration/test_nvidia_strict_tensor_composition.py::test_layer_norm_backward_flattens_rows_without_cpu_fallback
+      tests/integration/test_nvidia_strict_tensor_composition.py::test_fp32_addmm_with_vector_bias
+      -v --tb=short
+
+  - id: eager_ops_regression
+    name: Eager operator regression
+    min_passed: 1
+    command: >-
+      CUBLAS_WORKSPACE_CONFIG=:4096:8
+      PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
+      python -m pytest tests/integration/test_eager_ops.py -v --tb=short
+
+  - id: native_source_hosts
+    name: Native FlagGems host conformance
+    platforms: [ascend]
+    min_passed: 94
+    # The common regression groups use the wheel's default routes. Exercise
+    # the packaged FlagGems hosts here for operators that default to ACLNN.
+    command: >-
+      FLAGOS_OP_cos=flaggems FLAGOS_OP_mean__dim=flaggems FLAGOS_OP_cat=flaggems
+      PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
+      python -m pytest tests/integration/ops/test_native_ascend_hosts.py -v --tb=short
+      --junitxml="$RUNNER_TEMP/torch-fl-native-host-evidence/conformance.xml"
+
+  - id: native_source_hosts_metax
+    name: Native MetaX FlagGems host conformance
+    platforms: [metax]
+    min_passed: 72
+    command: >-
+      PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
+      python -m pytest tests/integration/ops/test_native_metax_hosts.py
+      tests/integration/ops/test_native_metax_qwen_routes.py -v --tb=short
+      --junitxml="$RUNNER_TEMP/torch-fl-native-host-evidence/conformance.xml"
+
+  - id: native_source_hosts_hygon
+    name: Native Hygon FlagGems host conformance
+    platforms: [hygon]
+    min_passed: 217
+    command: >-
+      PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
+      python -m pytest tests/integration/ops/test_hygon_native_hosts.py
+      tests/integration/ops/test_hygon_native_routes.py -v --tb=short
+      --junitxml="$RUNNER_TEMP/torch-fl-native-host-evidence/conformance.xml"

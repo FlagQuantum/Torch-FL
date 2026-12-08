@@ -32,6 +32,8 @@ import sys
 import torch
 import torch_fl  # noqa: F401
 
+from backend_conf import routed_backend_or_none
+
 
 DEVICE = "flagos:0"
 
@@ -108,9 +110,18 @@ class TestEmbeddingDenseBackwardDispatch:
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
+        """The per-op override picks the FlagGems Python path for embedding_dense_backward.
+
+        Skipped where the conf routes embedding_dense_backward to ``none``: the
+        op is then not claimed on PrivateUse1 at all, so the call reaches
+        cpu_fallback before the dispatcher and no override can show up in the
+        log.
+        """
+        if routed_backend_or_none("embedding_dense_backward") is None:
+            pytest.skip("embedding_dense_backward is routed to 'none' on this platform")
         result = _run_subprocess(
             {
-                "FLAGOS_LOG_DISPATCH": "1",
+                "FLAGOS_LOG": "dispatch",
                 "FLAGOS_OP_embedding_dense_backward": "flaggems_python",
             },
             check=False,
@@ -119,14 +130,6 @@ class TestEmbeddingDenseBackwardDispatch:
             "[flagos dispatch] embedding_dense_backward -> flagos_python"
             in result.stderr
         )
-
-    @pytest.mark.cuda
-    def test_dispatch_log_cuda_override(self):
-        result = _run_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_embedding_dense_backward": "cuda"}
-        )
-        assert result.returncode == 0
-        assert "[flagos dispatch] embedding_dense_backward -> cuda" in result.stderr
 
 
 class TestEmbeddingDenseBackwardAscendDispatch:

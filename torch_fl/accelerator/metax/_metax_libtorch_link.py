@@ -12,20 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Symlink MetaX libtorch .so into the active (official) torch wheel's lib dir.
+"""Select MetaX libtorch through a private torch facade.
 
-On MetaX we reuse PyTorch's CUDA boxing kernels (FLAGOS_METAX_BOXING) by running
+On MetaX we reuse PyTorch's CUDA boxing kernels by running
 the *MetaX* C++ runtime (libtorch_cpu.so / libtorch_cuda.so / libc10.so ...),
 which is a hard fork exporting ``at::maca::*`` symbols.  With a stock
 ``torch==X.Y.Z+cpu`` front-end, the process must load that fork instead of the
 upstream .so shipped in ``torch/lib``.
 
-The mechanism -- symlink replacement, ``_orig_backup/``, the RTLD_GLOBAL preload,
+The mechanism -- private facade and RTLD_GLOBAL preload --
 and why a pure ctypes preload cannot do this on its own -- lives in
 ``torch_fl.accelerator._vendor_libtorch``.  This module is just the MetaX .so
-lists; whether to relink at all is decided by
-``torch_fl.__init__._relink_vendor_libtorch`` (FLAGOS_METAX_BOXING=1 for an
-in-place MetaX build, or lib_maca/ being present for a self-contained wheel).
+lists; whether to select the vendor runtime is decided by
+``torch_fl.accelerator._loader.preload``. Native-host wheels keep the
+official CPU core; other MetaX builds reach the vendor torch through
+FLAGOS_VENDOR_TORCH_LIB or a self-contained lib_metax/ bundle.
 """
 
 from torch_fl.accelerator._vendor_libtorch import (
@@ -37,7 +38,7 @@ from torch_fl.accelerator._vendor_libtorch import (
     restore_original_libtorch as _restore,
 )
 
-_BUNDLE_DIR = "lib_maca"
+_BUNDLE_DIR = "lib_metax"
 
 # Core C++ .so that must come from the MetaX wheel as a self-consistent set.
 # libtorch_python.so is included because the stock one references symbols
@@ -49,7 +50,7 @@ _CORE_SO = (
     "libtorch_global_deps.so",
     "libtorch_python.so",
 )
-# CUDA .so the stock +cpu wheel does not ship at all; symlinked in fresh.
+# CUDA .so the stock +cpu wheel does not ship at all; exposed in the facade.
 # libshm.so is a DT_NEEDED of MetaX's libtorch_python.so (torch.multiprocessing's
 # shared-memory manager) and is a *different* build in the MetaX wheel, so it has
 # to come from the same set.
@@ -93,29 +94,28 @@ def _bundled_maca_lib():
 def _discover_maca_torch_lib():
     """Locate the MetaX libtorch .so dir.
 
-    Priority: bundled lib_maca/, then FLAGOS_MACA_TORCH_LIB, then sibling conda
+    Priority: bundled lib_metax/, then FLAGOS_VENDOR_TORCH_LIB, then sibling conda
     envs whose torch is a ``+metax``/``+maca`` build.
     """
     return discover_vendor_torch_lib(
         _BUNDLE_DIR,
         "libtorch_cuda.so",
-        env_override="FLAGOS_MACA_TORCH_LIB",
+        env_override="FLAGOS_VENDOR_TORCH_LIB",
         vendor_markers=_MARKERS,
     )
 
 
 def ensure_maca_libtorch_links():
-    """Symlink the active torch wheel's core .so to the MetaX wheel's copies.
+    """Select the MetaX core without changing the installed torch wheel.
 
-    Idempotent; reversible via ``torch/lib/_orig_backup/``.  Returns True if
-    links are in place (or already were), False if there was nothing to do (no
+    Idempotent. Returns True if the vendor core is selected, False if there was nothing to do (no
     bundle, no MetaX torch found, or torch already IS the MetaX wheel).
 
-    Deciding *whether* to relink is the caller's job -- see
-    ``torch_fl.__init__._relink_vendor_libtorch``, which gates on
-    FLAGOS_METAX_BOXING=1 for an in-place MetaX build and on lib_maca/ being
-    present for a self-contained wheel.  This used to self-gate on
-    FLAGOS_METAX_BOXING, which made the self-contained path a silent no-op:
+    Deciding *whether* to select it is the caller's job -- see
+    ``torch_fl.accelerator._loader.preload``, which skips native-host
+    builds (a self-contained boxing wheel finds lib_metax/, an in-place build
+    finds the vendor torch through FLAGOS_VENDOR_TORCH_LIB). This used to self-gate on a
+    mode variable, which made the self-contained path a silent no-op:
     the stock libtorch_cpu.so stayed in place and libtorch_cuda.so then failed
     to resolve at::maca symbols that only the forked CPU runtime defines.
     """
@@ -123,7 +123,7 @@ def ensure_maca_libtorch_links():
         _BUNDLE_DIR,
         _CORE_SO,
         extra_so=_CUDA_SO,
-        env_override="FLAGOS_MACA_TORCH_LIB",
+        env_override="FLAGOS_VENDOR_TORCH_LIB",
         vendor_markers=_MARKERS,
         probe_so="libtorch_cuda.so",
         vendor="MetaX",
@@ -132,5 +132,5 @@ def ensure_maca_libtorch_links():
 
 
 def restore_original_libtorch():
-    """Undo ensure_maca_libtorch_links(): remove links, restore backups."""
+    """Compatibility no-op; the installed torch wheel is never modified."""
     _restore(_CORE_SO, _CUDA_SO, bundle_dirname=_BUNDLE_DIR)

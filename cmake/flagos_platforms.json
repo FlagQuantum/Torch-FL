@@ -1,0 +1,605 @@
+{
+  "_comment": [
+    "Single source of truth for the flagos platform/build matrix.",
+    "Consumed by setup.py (via json) and by CMake (via string(JSON), see",
+    "cmake/FlagosPlatforms.cmake). Editing this file is how a platform's",
+    "build switches, runtime source dir, project languages, USE_* macro,",
+    "bundled-libtorch dir and wheel local-version tag are changed.",
+    "",
+    "Only genuinely platform-specific SDK path resolution (which env vars,",
+    "which default install dir) stays in the CMakeLists files; that is the",
+    "SDK-roots phase of issue #376, tracked separately."
+  ],
+  "default_accelerator": "cuda",
+  "kernel_switches": [
+    "FLAGOS_BUILD_VENDOR",
+    "FLAGOS_BUILD_FLAGGEMS",
+    "FLAGOS_BUILD_FLAGGEMS_CPP",
+    "FLAGOS_BUILD_TILEOPS"
+  ],
+  "kernel_set_names": {
+    "FLAGOS_BUILD_VENDOR": "vendor",
+    "FLAGOS_BUILD_FLAGGEMS": "flaggems",
+    "FLAGOS_BUILD_FLAGGEMS_CPP": "flaggems_cpp",
+    "FLAGOS_BUILD_TILEOPS": "tileops"
+  },
+  "_accelerators_comment": [
+    "kernel_defaults: what the platform builds before any explicit FLAGOS_BUILD_*",
+    "environment value. Every platform starts from all-ON; the entries below are",
+    "the resolved defaults. setup.py owns this resolution at build time and CMake",
+    "applies the same values when a switch was not passed as -D.",
+    "",
+    "pins: values an explicit -D/environment variable may not contradict, because",
+    "the platform cannot produce the other answer at all. The reason is shown in",
+    "the CMake FATAL_ERROR and mirrors setup.py's ValueError.",
+    "",
+    "pins must equal kernel_defaults for the same switch (a pin states the only",
+    "possible value; the default already is it).",
+    "",
+    "wheel_local: the wheel's PEP 440 local version segment -- the SDK it was",
+    "built against, in the same spelling the vendor's own wheels use",
+    "(cuda13.3, dtk2604, tops1.9.10, musa5.2.0, cann9.0.0, ppu2.0.0,",
+    "maca3.8.1.3). It is the build variant, not the publishing target: the",
+    "artifact goes to exactly one lane, flagos-pypi-<vendor>, so the lane is",
+    "already implied by the platform and does not belong in the filename. That",
+    "also keeps the artifact name unique across SDK variants of the same",
+    "platform, which a vendor-only segment would not (two MetaX images build two",
+    "different wheels against MACA 3.8.1.3 and 3.8.0).",
+    "",
+    "tsingmicro and bpu are empty: neither publishes to a lane, so neither",
+    "artifact carries a segment and both are called plain 2.10.0. mps is the one",
+    "non-SDK segment: it builds against no vendor SDK, and without it the Apple",
+    "wheel is named like a base build's, so it carries its platform id (+mps).",
+    "FLAGOS_WHEEL_LOCAL overrides the value for a dev build that must pin",
+    "something else.",
+    "",
+    "vendor: the vendor layer of the platform's name -- the NVIDIA, MetaX,",
+    "Hygon, ... company, and exactly the <lane> of flagos-pypi-<lane> where one",
+    "exists (nvidia, hygon, mthreads, enflame, thead, ...). It is the stable",
+    "public name: FLAGOS_ACCELERATOR accepts these vendor names, and the legacy",
+    "per-platform ids (cuda, dcu, musa, gcu, ppu, mps, bpu) stay accepted as",
+    "aliases. The accelerator key itself is the build-table id and does NOT",
+    "change, because CMake, setup.py, the wheel filename and the CI lane files",
+    "all key on it; the chip layer (Ascend 310B/910B, ...) is source-only and",
+    "never appears in a conf or an accelerator name. drobotics is spelled",
+    "without the hyphen Nexus uses (d-robotics) so it stays an identifier.",
+    "",
+    "pypi_lane: the flagos-pypi-<lane> repository this platform's wheel is",
+    "published to -- the {vendor} that build-infra's pypi_base expands to",
+    "(https://resource.flagos.net/repository/flagos-pypi-{vendor}/). This is the",
+    "publishing target and is deliberately not derived from wheel_local: that",
+    "names the build variant, and a platform publishes to one lane however many",
+    "SDK variants it builds. Empty where nothing is published (tsingmicro, bpu).",
+    "",
+    "registration: generated ATen registration fragments relative to csrc/aten.",
+    "base is always included for its platform. vendor and flaggems follow the",
+    "compiled kernel sets. native_host extends the FlagGems registration.",
+    "tileops replaces the default set when selected.",
+    "",
+    "vendor_torch_libraries: whether the platform ships a vendor libtorch in",
+    "the wheel. setup.py also records explicit native precision cohorts and",
+    "the Hygon device runtime in the compatibility manifest."
+  ],
+  "accelerators": {
+    "cuda": {
+      "vendor": "nvidia",
+      "registration": {
+        "flaggems": "generated/register_flaggems_nvidia.inc",
+        "native_host": "generated/register_flaggems_nvidia_native_host.inc"
+      },
+      "_comment": [
+        "NVIDIA CUDA. FlagGems serves the default operator routes. Optional",
+        "native precision libraries are staged separately by setup.py."
+      ],
+      "project_languages": [
+        "CUDA",
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "nvidia",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": false,
+      "wheel_local": "cuda13.3",
+      "pypi_lane": "nvidia",
+      "use_macro": "",
+      "writes_platform_marker": false,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": true,
+        "FLAGOS_BUILD_TILEOPS": true
+      },
+      "pins": {}
+    },
+    "ppu": {
+      "vendor": "thead",
+      "registration": {
+        "flaggems": "generated/register_flaggems_thead.inc",
+        "native_host": "generated/register_native_vendor_thead.inc"
+      },
+      "_comment": [
+        "T-Head PPU uses the PPU SDK CUDA-compatible runtime and FlagGems.",
+        "Operators outside the configured routes reach cpu_fallback."
+      ],
+      "project_languages": [
+        "CUDA",
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "nvidia",
+      "bundle_libdir": "lib_thead",
+      "vendor_torch_libraries": false,
+      "wheel_local": "ppu2.0.0",
+      "pypi_lane": "thead",
+      "use_macro": "",
+      "writes_platform_marker": false,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {}
+    },
+    "metax": {
+      "vendor": "metax",
+      "registration": {
+        "flaggems": "generated/register_flaggems_metax.inc",
+        "native_host": "generated/register_flaggems_metax_native_host.inc",
+        "tileops": "generated/register_tileops_metax.inc"
+      },
+      "_comment": [
+        "MetaX uses the MACA device runtime and FlagGems. FlagGems C++ wrappers",
+        "may be enabled explicitly with a MACA-built liboperators. Native-host",
+        "builds can include measured SDK and vendor precision routes."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "metax",
+      "aten_backends": [
+        "metax",
+        "cuda"
+      ],
+      "bundle_libdir": "lib_metax",
+      "vendor_torch_libraries": false,
+      "wheel_local": "maca3.8.1.3",
+      "pypi_lane": "metax",
+      "use_macro": "USE_MACA",
+      "writes_platform_marker": false,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": false,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {}
+    },
+    "kunlunxin": {
+      "vendor": "kunlunxin",
+      "registration": {
+        "vendor": "backends/kunlunxin/generated/kunlunxin_register.inc",
+        "flaggems": "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc"
+      },
+      "_comment": [
+        "Kunlunxin XPU: a native PrivateUse1 backend. The ops live in the vendor",
+        "op library (xdnn_pytorch) and the runtime sources under kunlunxin/ call",
+        "the XPU SDK's own C runtime (libxpurt) directly, so no tensor is ever",
+        "re-dispatched onto the CUDA dispatch key. The SDK",
+        "also ships a CUDA-shaped surface (cuda_runtime.h from XPU_ROOT,",
+        "libcudart.so.12 from XCUDART_ROOT) which the vendor torch uses, but the",
+        "flagos runtime does not: it is what the de-boxed backend deliberately",
+        "routes around. No FlagGems liboperators exists for the XPU SDK, so the",
+        "C++ wrappers stay off."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "kunlunxin",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": true,
+      "wheel_local": "",
+      "pypi_lane": "",
+      "use_macro": "USE_KUNLUNXIN",
+      "writes_platform_marker": false,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {
+        "FLAGOS_BUILD_VENDOR": {
+          "value": true,
+          "reason": "xdnn_pytorch is the only operator library the XPU SDK provides"
+        },
+        "FLAGOS_BUILD_FLAGGEMS_CPP": {
+          "value": false,
+          "reason": "no FlagGems liboperators.so exists for the XPU SDK"
+        }
+      }
+    },
+    "iluvatar": {
+      "vendor": "iluvatar",
+      "registration": {
+        "vendor": "backends/iluvatar/generated/iluvatar_register.inc",
+        "flaggems": "backends/iluvatar/generated/iluvatar_flaggems_register.inc"
+      },
+      "_comment": [
+        "Iluvatar BI-V150 (Tianshu), corex 4.5.0 SDK. The SDK is CUDA-shaped",
+        "(cuda_runtime.h, libcudart.so.10.2, libcupti.so.10.2) but there is no",
+        "c10::cuda in this build: the platform has its own runtime sources",
+        "(runtime_dir iluvatar) that call corex's C runtime directly and keep",
+        "their own stream registry, so the wheel links the CPU torch and never",
+        "libtorch_cuda.so / libc10_cuda.so. That is what makes a compliant",
+        "test environment (torch 2.x+cpu) possible at all.",
+        "FlagGems Python uses the Iluvatar FlagTree backend. Native routes call",
+        "the CoreX libraries (ixdnn, ixblas) directly. The build uses CPU torch",
+        "without a bundled vendor libtorch.",
+        "The wheel carries a local version segment (corex4.5.0) but no pypi_lane:",
+        "the self-hosted CI lane builds and tests the wheel without publishing",
+        "it to a package index."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "iluvatar",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": false,
+      "wheel_local": "corex4.5.0",
+      "pypi_lane": "",
+      "use_macro": "USE_ILUVATAR",
+      "writes_platform_marker": true,
+      "c10_cuda_no_cmake_configure": false,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {
+        "FLAGOS_BUILD_VENDOR": {
+          "value": true,
+          "reason": "corex's CUDA-named C ABI (cudnn/ixdnn + cublas/ixblas) is the only vendor operator library the SDK provides"
+        },
+        "FLAGOS_BUILD_FLAGGEMS_CPP": {
+          "value": false,
+          "reason": "no FlagGems liboperators.so exists for corex"
+        }
+      }
+    },
+    "ascend": {
+      "vendor": "ascend",
+      "registration": {
+        "base": "backends/ascend/generated/ascend_register.inc",
+        "flaggems": "backends/ascend/generated/flaggems_register.inc"
+      },
+      "_comment": [
+        "Huawei CANN: ACLNN serves the native operator routes and FlagGems",
+        "Python is on by default with FlagTree Triton."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "ascend",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": false,
+      "wheel_local": "cann9.0.0",
+      "pypi_lane": "ascend",
+      "use_macro": "USE_ASCEND",
+      "writes_platform_marker": true,
+      "c10_cuda_no_cmake_configure": false,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {
+        "FLAGOS_BUILD_VENDOR": {
+          "value": true,
+          "reason": "ACLNN is the only operator library the CANN toolkit provides"
+        }
+      }
+    },
+    "tsingmicro": {
+      "vendor": "tsingmicro",
+      "registration": {
+        "flaggems": "generated/register_flaggems_tsingmicro.inc",
+        "base": "generated/register_tsingmicro.inc"
+      },
+      "_comment": [
+        "TsingMicro Kuiper uses FlagGems Python for its operator routes.",
+        "FLAGOS_BUILD_VENDOR is NOT a no-op: aten/backends/tsingmicro/rng.cc holds the",
+        "host-draw RNG kernels (rand/randn/uniform_/normal_/randint/randperm), and",
+        "register.cc claims them unconditionally on USE_TSINGMICRO. Excluding that",
+        "directory leaves the m.impl() references unresolved, so the switch is pinned ON",
+        "rather than left as a default an explicit =0 could override into a link error.",
+        "FlagGems C++ is OFF, unlike cuda: it links liboperators.so, and no FlagGems",
+        "wheel carries one (flag_gems ships py3-none-any). CMakeLists.txt makes a",
+        "missing FlagGems_DIR a FATAL_ERROR, so leaving it on turns `pip install` for",
+        "this platform into a configure failure unless the user has built FlagGems",
+        "from source. Nothing routes to flaggems_cpp here either. Same as dcu/musa/bpu."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "tsingmicro",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": false,
+      "wheel_local": "",
+      "pypi_lane": "",
+      "use_macro": "USE_TSINGMICRO",
+      "writes_platform_marker": true,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {
+        "FLAGOS_BUILD_VENDOR": {
+          "value": true,
+          "reason": "aten/backends/tsingmicro/rng.cc holds the host-draw RNG kernels register.cc claims unconditionally; without it the build does not link"
+        }
+      }
+    },
+    "dcu": {
+      "vendor": "hygon",
+      "registration": {
+        "flaggems": "generated/register_flaggems_hygon.inc",
+        "native_host": "generated/register_native_vendor_hygon.inc;generated/register_flaggems_hygon_native_host.inc"
+      },
+      "_comment": [
+        "Hygon uses the DTK device runtime and FlagGems with the official",
+        "CPU torch core. Native-host builds can include HCU precision routes."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "nvidia",
+      "bundle_libdir": "lib_hygon",
+      "vendor_torch_libraries": false,
+      "wheel_local": "dtk2604",
+      "pypi_lane": "hygon",
+      "use_macro": "USE_DCU",
+      "writes_platform_marker": false,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {
+        "FLAGOS_BUILD_FLAGGEMS_CPP": {
+          "value": false,
+          "reason": "no FlagGems liboperators.so exists for DTK"
+        }
+      }
+    },
+    "gcu": {
+      "vendor": "enflame",
+      "registration": {
+        "vendor": "backends/enflame/generated/gcu_register.inc",
+        "flaggems": "backends/enflame/generated/gcu_flaggems_register.inc"
+      },
+      "_comment": [
+        "Enflame GCU: no CUDA runtime, topsaten provides the native compute ops",
+        "(FLAGOS_BUILD_VENDOR), ops without a topsaten kernel fall back to CPU.",
+        "FlagGems Python shares the same dispatcher."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "enflame",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": false,
+      "wheel_local": "tops1.9.10",
+      "pypi_lane": "enflame",
+      "use_macro": "USE_GCU",
+      "writes_platform_marker": true,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {}
+    },
+    "musa": {
+      "vendor": "mthreads",
+      "registration": {
+        "vendor": "backends/mthreads/generated/musa_register.inc",
+        "flaggems": "backends/mthreads/generated/musa_flaggems_register.inc"
+      },
+      "_comment": [
+        "Moore Threads MUSA: native mudnn operator routes with FlagGems Python",
+        "where the operator is covered by the vendor Triton backend."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "mthreads",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": false,
+      "wheel_local": "musa5.2.0",
+      "pypi_lane": "mthreads",
+      "use_macro": "USE_MUSA",
+      "writes_platform_marker": true,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {
+        "FLAGOS_BUILD_VENDOR": {
+          "value": true,
+          "reason": "mudnn is the only kernel source this toolchain can build"
+        },
+        "FLAGOS_BUILD_FLAGGEMS_CPP": {
+          "value": false,
+          "reason": "no FlagGems liboperators.so exists for MUSA"
+        }
+      }
+    },
+    "bpu": {
+      "vendor": "drobotics",
+      "registration": {
+        "base": "backends/bpu/generated/bpu_register.inc"
+      },
+      "_comment": [
+        "D-Robotics RDK BPU: the runtime layer (UCP allocator, device/stream stubs)",
+        "is native, and so is the generated operator layer in backends/bpu/.",
+        "Those kernels submit single-operator .hbm artifacts from the library named",
+        "by FLAGOS_BPU_OPLIB; without that variable each one takes its own CPU",
+        "round-trip, so the route is correct but unaccelerated.",
+        "Whole-graph acceleration is the torch.compile backend."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "bpu",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": false,
+      "wheel_local": "",
+      "pypi_lane": "",
+      "use_macro": "USE_BPU",
+      "writes_platform_marker": true,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": false,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {
+        "FLAGOS_BUILD_FLAGGEMS_CPP": {
+          "value": false,
+          "reason": "the BPU executes compiled graphs and has no per-operator kernels at all"
+        }
+      },
+      "aten_backends": [
+        "bpu"
+      ]
+    },
+    "cambricon": {
+      "vendor": "cambricon",
+      "registration": {
+        "vendor": "backends/cambricon/generated/cambricon_register.inc",
+        "flaggems": "backends/cambricon/generated/cambricon_flaggems_register.inc"
+      },
+      "_comment": [
+        "Cambricon MLU (BANG). Its runtime calls libcnrt directly for allocation,",
+        "streams, and events. Native operator routes use CNNL.",
+        "",
+        "The wheel runs on the stock torch+cpu. torch_mlu is intentionally NOT",
+        "a dependency -- it hard-links its own libtorch and is ABI-bound to one",
+        "vendor torch minor -- so vendor_torch_libraries is false. The",
+        "torch.mlu/torch_mlu surface FlagGems and Triton's mlu driver read is",
+        "synthesized at import time by torch_fl/accelerator/cambricon/",
+        "_cambricon_compat.py, backed by the runtime this row builds.",
+        "",
+        "FlagGems Python is ON and is the primary operator route. Its Triton",
+        "backend comes from the lane's `triton` wheel (3.4.0+mlu2.1.1), not from",
+        "a `flagtree` package: flagtree is deliberately not installed here. The",
+        "CNNL kernels under aten/backends/cambricon/ cover the ops FlagGems does",
+        "not and are still being added -- until then those ops reach",
+        "cpu_fallback, which is what backends_cambricon.conf records.",
+        "",
+        "wheel_local names the Neuware build variant (neuware4.6.7), matching how",
+        "the other lanes carry their SDK segment.",
+        "",
+        "pypi_lane is empty: no CI runner carries this platform yet, so there is no",
+        "lane to publish to and no .github/configs/cambricon.yml. A release job reads",
+        "its runner label and image from that file, so a pypi_lane without one only",
+        "asks release.yml for a job it cannot run. This is the state kunlunxin,",
+        "iluvatar, tsingmicro, bpu and mps are in. Set it back to \"cambricon\" in the",
+        "same change that adds the config file and the hook.",
+        "The chip layer (MLU370/MLU590) is source-only and never appears here."
+      ],
+      "project_languages": [
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "cambricon",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": false,
+      "wheel_local": "neuware4.6.7",
+      "pypi_lane": "",
+      "use_macro": "USE_CAMBRICON",
+      "writes_platform_marker": true,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": true,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {
+        "FLAGOS_BUILD_FLAGGEMS_CPP": {
+          "value": false,
+          "reason": "no FlagGems liboperators.so exists for the Neuware SDK"
+        }
+      }
+    },
+    "mps": {
+      "vendor": "apple",
+      "registration": {
+        "base": "backends/apple/generated/mps_register.inc"
+      },
+      "_comment": [
+        "Apple Silicon (M-series) via Metal.",
+        "FlagGems and FlagTree",
+        "are all off (there is no Metal Triton line to build against).",
+        "csrc/runtime/accelerator/apple/ is Objective-C++ (OBJCXX) because Metal is an",
+        "Objective-C API; the runtime links -framework Metal/-framework Foundation.",
+        "FLAGOS_BUILD_VENDOR is ON so the operator tree (backends/apple/, an",
+        "MPSGraph-first wrapper set) compiles; it is Objective-C++ and links",
+        "MetalPerformanceShadersGraph on top of the runtime's Metal/Foundation."
+      ],
+      "project_languages": [
+        "OBJCXX",
+        "CXX",
+        "C"
+      ],
+      "runtime_dir": "apple",
+      "bundle_libdir": "lib",
+      "vendor_torch_libraries": false,
+      "wheel_local": "mps",
+      "pypi_lane": "",
+      "use_macro": "USE_MPS",
+      "writes_platform_marker": true,
+      "c10_cuda_no_cmake_configure": true,
+      "kernel_defaults": {
+        "FLAGOS_BUILD_VENDOR": true,
+        "FLAGOS_BUILD_FLAGGEMS": false,
+        "FLAGOS_BUILD_FLAGGEMS_CPP": false,
+        "FLAGOS_BUILD_TILEOPS": false
+      },
+      "pins": {
+        "FLAGOS_BUILD_FLAGGEMS_CPP": {
+          "value": false,
+          "reason": "no FlagGems liboperators.so exists for the Metal stack"
+        }
+      }
+    }
+  }
+}

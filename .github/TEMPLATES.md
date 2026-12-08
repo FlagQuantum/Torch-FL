@@ -29,7 +29,7 @@ Before creating any PR:
 cat .github/AI_AGENT_GUIDE.md
 
 # 2. Validate your changes
-python scripts/validate_ai_pr.py --pr-body pr_description.md
+python scripts/tools/validate_ai_pr.py --pr-body pr_description.md
 
 # 3. Run tests and save output
 pytest tests/unit/ -v > test_output.txt 2>&1
@@ -44,7 +44,7 @@ gh pr create \
 ### Key Requirements for AI Agents
 
 ✅ **MUST DO:**
-- Write everything in **English** (CLAUDE.md requirement)
+- Write everything in **English** (AGENTS.md requirement)
 - Use the AI PR template (`.github/PULL_REQUEST_TEMPLATE/ai_agent_pr.md`)
 - Include actual test output (paste command results)
 - Provide root cause analysis (not just symptoms)
@@ -64,17 +64,17 @@ gh pr create \
 
 ### Validation Script
 
-Use `scripts/validate_ai_pr.py` to check your PR before submission:
+Use `scripts/tools/validate_ai_pr.py` to check your PR before submission:
 
 ```bash
 # Basic validation
-python scripts/validate_ai_pr.py
+python scripts/tools/validate_ai_pr.py
 
 # With PR body file
-python scripts/validate_ai_pr.py --pr-body my_pr.md
+python scripts/tools/validate_ai_pr.py --pr-body my_pr.md
 
 # Skip linting (if you've already confirmed it passes)
-python scripts/validate_ai_pr.py --skip-lint
+python scripts/tools/validate_ai_pr.py --skip-lint
 ```
 
 The script checks:
@@ -120,7 +120,7 @@ The script checks:
 
 ## Related Documentation
 
-- **Project conventions**: `/CLAUDE.md` (language requirements, workflows)
+- **Project conventions**: `/AGENTS.md` (language requirements, workflows)
 - **Contributing guide**: `/CONTRIBUTING.md` (development workflow)
 - **README**: `/README.md` (project overview, build instructions)
 - **AI agent guide**: `.github/AI_AGENT_GUIDE.md` (detailed AI guidelines)

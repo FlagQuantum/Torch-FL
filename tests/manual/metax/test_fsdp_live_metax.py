@@ -28,7 +28,7 @@ Covers both generations of FSDP on the flagos device:
     2. ``split_with_sizes_copy.out`` -- FSDP2's all-gather copy-out -- left its
        ``self`` input on flagos, so the boxing kernel re-dispatched to
        PrivateUse1 into itself and recursed until SIGSEGV. Fixed in
-       scripts/codegen_ops.py by boxing const Tensor inputs of the
+       scripts/codegen/codegen_ops.py by boxing const Tensor inputs of the
        TensorListBoxingGuard kernels.
 
 Correctness is checked against a *single-GPU* reference rather than just
@@ -38,8 +38,8 @@ same input, so per-step losses must match the reference to tolerance and must
 agree across ranks.
 
 Run (from repo root):
-    ACCELERATOR=metax FLAGOS_METAX_BOXING=1 \
-    MACA_PATH=/opt/maca METAX_PATH=/opt/maca \
+    FLAGOS_ACCELERATOR=metax \
+    MACA_PATH=/opt/maca \
     LD_LIBRARY_PATH=/opt/maca/lib:/opt/maca/lib64:$LD_LIBRARY_PATH \
     PYTHONPATH=$PWD \
     python tests/manual/metax/test_fsdp_live_metax.py --world-size 2

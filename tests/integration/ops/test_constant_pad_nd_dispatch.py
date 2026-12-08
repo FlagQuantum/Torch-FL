@@ -33,6 +33,8 @@ import torch
 import torch.nn.functional as F
 import torch_fl  # noqa: F401
 
+from backend_conf import routed_backend_or_none
+
 
 DEVICE = "flagos:0"
 
@@ -100,22 +102,22 @@ class TestConstantPadNdDispatch:
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
+        """The per-op override selects the FlagGems Python path for constant_pad_nd.
+
+        Skipped where the conf routes constant_pad_nd to ``none``: the op is
+        then not claimed on PrivateUse1 at all, so the call reaches cpu_fallback
+        before the dispatcher and no override can show up in the log.
+        """
+        if routed_backend_or_none("constant_pad_nd") is None:
+            pytest.skip("constant_pad_nd is routed to 'none' on this platform")
         result = _run_subprocess(
             {
-                "FLAGOS_LOG_DISPATCH": "1",
+                "FLAGOS_LOG": "dispatch",
                 "FLAGOS_OP_constant_pad_nd": "flaggems_python",
             },
             check=False,
         )
         assert "[flagos dispatch] constant_pad_nd -> flagos_python" in result.stderr
-
-    @pytest.mark.cuda
-    def test_dispatch_log_cuda_override(self):
-        result = _run_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_constant_pad_nd": "cuda"}
-        )
-        assert result.returncode == 0
-        assert "[flagos dispatch] constant_pad_nd -> cuda" in result.stderr
 
 
 class TestConstantPadNdAscendDispatch:

@@ -17,6 +17,8 @@ where.self dispatch tests
 
 Verifies that torch.where (condition, self, other):
   - produces correct results on flagos device
+  - the out= spelling does too, including the 0-dim `self` that ATen's
+    `_safe_softmax` calls it with
   - C++ wrapper routes to cuda/metax backend
   - attempting flaggems backend raises an error (not implemented)
 
@@ -31,6 +33,8 @@ import sys
 
 import torch
 import torch_fl  # noqa: F401
+
+from backend_conf import routed_backend_or_none
 
 
 DEVICE = "flagos:0"
@@ -94,14 +98,102 @@ class TestWhereCorrectness:
         assert out.device.type == "flagos"
 
 
+class TestWhereOutCorrectness:
+    """The `out=` spelling, which is a separate ATen overload from `where.self`.
+
+    It is what ATen's eager `_safe_softmax` ends on -- once per attention layer in
+    the SDPA math path -- and it calls `where` with a 0-dim `self` spelling the
+    zero, so that shape is covered here rather than left to the plain overload's
+    tests.
+    """
+
+    @pytest.mark.anyplatform
+    def test_out_matches_cpu(self):
+        torch.manual_seed(0)
+        cond = torch.rand(4, 8, device=DEVICE) > 0.5
+        a = torch.randn(4, 8, device=DEVICE)
+        b = torch.randn(4, 8, device=DEVICE)
+        out = torch.empty(4, 8, device=DEVICE)
+        returned = torch.where(cond, a, b, out=out)
+        assert returned is out
+        torch.testing.assert_close(
+            out.cpu(), torch.where(cond.cpu(), a.cpu(), b.cpu()), rtol=0, atol=0
+        )
+
+    @pytest.mark.anyplatform
+    def test_out_zero_dim_self(self):
+        """The `_safe_softmax` spelling: a 0-dim value operand broadcast over `out`."""
+        torch.manual_seed(0)
+        cond = torch.rand(4, 8, device=DEVICE) > 0.5
+        b = torch.randn(4, 8, device=DEVICE)
+        zero = torch.tensor(0.0, device=DEVICE)
+        out = torch.empty(4, 8, device=DEVICE)
+        torch.where(cond, zero, b, out=out)
+        torch.testing.assert_close(
+            out.cpu(),
+            torch.where(cond.cpu(), torch.tensor(0.0), b.cpu()),
+            rtol=0,
+            atol=0,
+        )
+
+    @pytest.mark.anyplatform
+    def test_out_broadcast_condition(self):
+        """The condition is the wider operand, so it is the values that expand."""
+        torch.manual_seed(0)
+        cond = torch.rand(1, 8, device=DEVICE) > 0.5
+        a = torch.randn(4, 1, device=DEVICE)
+        b = torch.randn(4, 1, device=DEVICE)
+        out = torch.empty(4, 8, device=DEVICE)
+        torch.where(cond, a, b, out=out)
+        torch.testing.assert_close(
+            out.cpu(), torch.where(cond.cpu(), a.cpu(), b.cpu()), rtol=0, atol=0
+        )
+
+    @pytest.mark.anyplatform
+    def test_out_grows_from_empty(self):
+        torch.manual_seed(0)
+        cond = torch.rand(2, 4, device=DEVICE) > 0.5
+        a = torch.randn(2, 4, device=DEVICE)
+        b = torch.randn(2, 4, device=DEVICE)
+        out = torch.empty(0, device=DEVICE)
+        torch.where(cond, a, b, out=out)
+        assert out.shape == (2, 4)
+        torch.testing.assert_close(
+            out.cpu(), torch.where(cond.cpu(), a.cpu(), b.cpu()), rtol=0, atol=0
+        )
+
+    @pytest.mark.anyplatform
+    def test_out_rejects_uncastable_dtype(self):
+        """A result that cannot be cast to `out` must raise, not narrow silently.
+
+        The exception class is deliberately not pinned: ATen's own out= contract
+        raises `RuntimeError`, and the FlagGems route asserts instead. What is
+        under test is that neither route writes a truncated result.
+        """
+        cond = torch.tensor([True, False], device=DEVICE)
+        a = torch.randn(2, device=DEVICE)
+        b = torch.randn(2, device=DEVICE)
+        out = torch.empty(2, dtype=torch.int32, device=DEVICE)
+        with pytest.raises(Exception):  # noqa: B017 - see the docstring
+            torch.where(cond, a, b, out=out)
+
+
 class TestWhereDispatch:
     """Verify dispatch routing for where.self op."""
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
+        """The per-op override selects the FlagGems Python path for where.self.
+
+        Skipped where the conf routes where.self to ``none``: the op is then not
+        claimed on PrivateUse1 at all, so the call reaches cpu_fallback before
+        the dispatcher and no override can show up in the log.
+        """
+        if routed_backend_or_none("where.self") is None:
+            pytest.skip("where.self is routed to 'none' on this platform")
         result = _run_subprocess(
             {
-                "FLAGOS_LOG_DISPATCH": "1",
+                "FLAGOS_LOG": "dispatch",
                 "FLAGOS_OP_where__self": "flaggems_python",
             },
             check=False,
@@ -111,28 +203,24 @@ class TestWhereDispatch:
     @pytest.mark.flaggems
     @pytest.mark.main_ops
     def test_dispatch_log_flaggems_runtime(self):
-        """With the FlagGems runtime path on, where.self routes to flagos_python."""
-        result = _run_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_USE_FLAGGEMS": "1"}
-        )
+        """With the FlagGems runtime path available, where.self keeps its conf route.
+
+        Skipped where the conf routes where.self away from FlagGems. GCU does:
+        FlagGems' kernel compiles for float32/float16/int32, but an int64
+        operand hits GCU300's "64-bit data type not supported" rejection, so the
+        op stays unregistered and ATen's composite runs on the CPU instead of
+        turning a working cpu_fallback into a hard error.
+        """
+        if routed_backend_or_none("where.self") != "flagos_python":
+            pytest.skip("where.self does not route through FlagGems on this platform")
+        result = _run_subprocess({"FLAGOS_LOG": "dispatch"})
         assert result.returncode == 0, f"Failed:\n{result.stderr}"
         assert "[flagos dispatch] where.self -> flagos_python" in result.stderr
-
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        result = _run_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_where__self": "cuda"}
-        )
-        if result.returncode != 0 and "backend not registered" in result.stderr:
-            pytest.skip("cuda backend not available in this build")
-        assert result.returncode == 0, f"Failed:\n{result.stderr}"
-        assert "[flagos dispatch] where.self -> cuda" in result.stderr
 
     @pytest.mark.metax
     def test_dispatch_log_metax(self):
         result = _run_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_where__self": "metax"}
+            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_where__self": "metax"}
         )
         assert result.returncode == 0, f"Failed:\n{result.stderr}"
         assert "[flagos dispatch] where.self -> metax" in result.stderr

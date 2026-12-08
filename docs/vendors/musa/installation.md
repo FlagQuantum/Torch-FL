@@ -30,18 +30,21 @@ pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
 git clone https://github.com/flagos-ai/PyTorch-Plugin-FL.git
 cd PyTorch-Plugin-FL
 
-ACCELERATOR=musa pip install --no-build-isolation -v -e .
+FLAGOS_ACCELERATOR=musa pip install --no-build-isolation -v -e .
 ```
 
 Build flags:
-- `ACCELERATOR=musa`: selects the MUSA build path and enables `MUSA_KERNEL=ON`
-- `MUSA_KERNEL=ON`: compiles generated `mudnn` operator kernels (automatic when `ACCELERATOR=musa`)
-- `FLAGGEMS_PYTHON=ON`: compiles the optional Python dispatcher callers into the same wheel; runtime routing stays native unless `FLAGOS_USE_FLAGGEMS=1`
-- `CUDA_KERNEL=OFF`: automatically disabled (the MUSA toolkit exports no CUDA symbols)
-- `FLAGGEMS_KERNEL=OFF`: automatically disabled because the FlagGems C++ runtime is not built for MUSA
+- `FLAGOS_ACCELERATOR=musa`: selects the MUSA build path and enables `FLAGOS_BUILD_VENDOR=ON`
+- `FLAGOS_BUILD_VENDOR=ON`: compiles generated `mudnn` operator kernels (automatic when `FLAGOS_ACCELERATOR=musa`)
+- `FLAGOS_BUILD_FLAGGEMS=ON`: compiles the optional Python dispatcher callers into the same wheel; runtime routing comes from `backends_mthreads.conf`
+- CMake requires both `libmudnn.so` and `include/mudnncxx/mudnn.h` to compile
+  the vendor kernels. If either is missing, CMake warns and records the
+  build without the vendor kernel set. Set `FLAGOS_MUSA_REQUIRE_VENDOR=ON`
+  in CMake to require the complete SDK.
+- `FLAGOS_BUILD_FLAGGEMS_CPP=OFF`: automatically disabled because the FlagGems C++ runtime is not built for MUSA
 - `--no-build-isolation`: **required** (without it, pip resolves its own torch into a build overlay, and the extension links against that instead of your installed torch, causing `import torch_fl` to fail with `undefined symbol: c10::ValueError`)
 
-The build runs `scripts/codegen_mudnn.py` to generate kernels. Coverage is **64 generated ops** plus 2 handwritten convolution kernels; native RNG kernels add muRAND-backed `rand`/`randn`, `rand_like`/`randn_like`, `randint`, `normal_`, `uniform_`, `random_`, and mudnn dropout paths. Everything outside those sets reaches the `cpu_fallback`.
+The build runs `scripts/codegen/codegen_mudnn.py` to generate kernels. Coverage is **64 generated ops** plus 2 handwritten convolution kernels; native RNG kernels add muRAND-backed `rand`/`randn`, `rand_like`/`randn_like`, `randint`, `normal_`, `uniform_`, `random_`, and mudnn dropout paths. Everything outside those sets reaches the `cpu_fallback`.
 
 ### Why no-build-isolation is required
 
@@ -79,15 +82,56 @@ print(f"abs matches CPU: {torch.allclose(y.cpu(), x.cpu().abs())}")
 
 ### Runtime backend selection
 
-`torch_fl` installs a `lib/flagos_platform` marker so the runtime picks `backends_musa.conf` automatically. This native-only mode requires no environment variable override.
+`torch_fl` installs a `lib/flagos_platform` marker so the runtime picks `backends_mthreads.conf` automatically. This native-only mode requires no environment variable override.
 
-The same wheel also contains a narrow hybrid route set. Enable it with:
+There is no `FLAGOS_USE_FLAGGEMS` opt-in and no separate `*_flagos_py.conf`
+narrow hybrid set. `backends_mthreads.conf` is generated FlagGems-first: of the 515
+ops MUSA registers on PrivateUse1, 468 resolve to `flaggems` and 47 to `musa`,
+and the remaining ops are written `none` because MUSA does not register them, so
+they reach `cpu_fallback`. Where a mudnn kernel exists behind an op FlagGems
+wins, the entry carries a `# musa` annotation. Reading the file tells you the
+whole routing.
 
-```bash
-export FLAGOS_USE_FLAGGEMS=1
-```
+The 47 native routes are the ops FlagGems does not cover at all plus the ops
+listed in `NATIVE_TRITON_GAPS["musa"]`, which FlagGems cannot execute correctly
+on this stack: the bf16 wrapped-number lowering failure in the pointwise
+arithmetic family (including its in-place `.Tensor` forms, which is where ATen's
+wrapped-number boxing sends `add_.Scalar`, `_foreach_add_` and AdamW's foreach
+step), the RNG bridge, and `sort`. Three of those gap ops have no mudnn kernel
+either and stay `none`. FlagGems is not patched for MUSA.
 
-This selects `backends_musa_flagos_py.conf`: native mudnn/muRAND remains authoritative for every native schema, including RNG and dropout, while `all`, `all.dims`, `any`, `any.dims`, `index_add`, `index_add_`, and `repeat_interleave.Tensor` route to the FlagGems Python caller. The hybrid routes require FlagGems and the MThreads FlagTree compiler/runtime. On the measured host, FlagGems 5.0.2 executed with the vendor `flagtree-0.5.0+mthreads3.1` wheel (Triton 3.1.0, backend `mthreads`). The generic installed Triton 3.7.1 is not sufficient and must not be used for this path. The vendor wheel SHA-256 was `197b0c6954ad8b3edef51138311a8c4f3aea75b90ba0f69d3c2fda95a76b6b1b`.
+The FlagGems routes require FlagGems and the MThreads FlagTree compiler/runtime.
+On the measured host, FlagGems `5.4.0rc2.post1` (master, installed from source)
+executed with `flagtree 0.6.2a3+mthreads3.6` (Triton 3.6.0, backend `mthreads`).
+A generic PyPI Triton wheel is not sufficient -- it ships no `mthreads` backend
+-- and must not be used for this path.
+
+To pin the table to one backend for A/B measurement, set
+`FLAGOS_FORCE_BACKEND` to `flaggems` or `vendor`. Ops the target does not
+implement are listed on stderr and stay on their configured backend.
+
+### Streams and AOT hosts
+
+The PrivateUse1 guard supplies `torch.Stream` and the current MUSA stream per
+thread and device. Mudnn, RNG, blocking copies, FlagTree, and Inductor use that
+selection. New streams are borrowed from a bounded pool on each device.
+
+The shared hardware lane builds a `FLAGOS_BUILD_NATIVE_HOST=1` wheel with the
+pinned FlagTree loader and MUSA SDK. It preflights and installs the wheel into
+a separate import directory before running the common `test_compiled_stream_chain`.
+The MUSA launcher uses the compiler target's warp size and the SDK tensor
+descriptor encoding.
+
+The native host build uses the published FlagGems scalar `lerp_` implementation
+with FP32 arithmetic for BF16 tensors. The generated MUSA foreach operators
+cover dense BF16 AdamW state and updates with the vendor's fused FP32
+arithmetic. These kernels are compiled with `mcc` when the wheel is built.
+The BF16 sum route uses the vendor's contiguous input layout, and muDNN
+matrix multiplication follows PyTorch's deterministic-algorithm setting.
+The muDNN routes pass eligible
+CPU scalars directly to the device kernels while preserving the ATen promotion
+rules. The generated cross-entropy route calls the muDNN eager loss for
+contiguous FP32 logits and unweighted class-index targets with mean reduction.
 
 ## Testing
 
@@ -97,14 +141,14 @@ Run the MUSA dispatch suite:
 pytest tests/integration/ops/test_musa_dispatch.py -v
 ```
 
-This test file checks that ops route to the `musa` backend, exercises per-op environment overrides, and validates results against CPU references. It replaces the generic per-op tests in `tests/integration/ops/`, which assert `-> cuda` routing that MUSA builds cannot produce (no CUDA boxing kernels are compiled).
+This test file checks that ops route to the `musa` backend, exercises per-op environment overrides, and validates results against CPU references. It replaces the generic per-op tests in `tests/integration/ops/`, which assert `-> boxing` routing that MUSA builds cannot produce (no CUDA boxing kernels are compiled).
 
 Run the autocast and GradScaler suite:
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 ACCELERATOR=musa \
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 FLAGOS_ACCELERATOR=musa \
   LD_LIBRARY_PATH=/usr/local/musa/lib:$LD_LIBRARY_PATH \
-  pytest tests/integration/test_amp.py -v
+  pytest tests/integration/test_amp_contract.py -m amp -v
 ```
 
 Run common operator smoke tests:
@@ -113,13 +157,13 @@ Run common operator smoke tests:
 pytest tests/integration/ops/test_common_ops.py -v -s --tb=short
 ```
 
-**Note**: MUSA has no CI configuration file (`.github/configs/musa.yml` does not exist), so all validation is manual.
+**Note**: MUSA has no CI configuration file (`.github/configs/mthreads.yml` does not exist), so all validation is manual.
 
 ## Operator Coverage
 
 ### Generated operators (64 ops)
 
-Category-driven codegen via `scripts/codegen_mudnn.py` covers:
+Category-driven codegen via `scripts/codegen/codegen_mudnn.py` covers:
 
 - **Unary**: abs, sqrt, rsqrt, exp, log, log2, log10, log1p, sin, cos, acos, atan, tanh, sigmoid, silu, relu, gelu, erf, floor, ceil, sign
 - **Binary**: add, mul, sub, div, pow, eq, ne, lt, le, gt, ge, maximum, minimum, logical_and, logical_or, logical_xor
@@ -130,7 +174,7 @@ Category-driven codegen via `scripts/codegen_mudnn.py` covers:
 
 ### Handwritten operators (2 ops)
 
-**Convolution** (`csrc/aten/backends/musa/mudnn_conv.cc`):
+**Convolution** (`csrc/aten/backends/mthreads/mudnn_conv.cc`):
 - `convolution_overrideable` cannot be left unregistered (ATen's default raises rather than being boxable to CPU)
 - `mudnn`'s `Convolution` covers 2 spatial dims only:
   - conv1d runs as 2D conv with unit `H` dim (exact against CPU)
@@ -138,7 +182,7 @@ Category-driven codegen via `scripts/codegen_mudnn.py` covers:
 - Bias is a separate broadcast `Binary::ADD`; `RunFusion` accepts bias only for non-grouped 2D
 - Algorithm is chosen by trial and cached per shape (since `GetRecommendForwardAlgorithm` can name one that `Run` then rejects)
 
-**Copy and cast** (`csrc/aten/backends/musa/mudnn_copy.cc`):
+**Copy and cast** (`csrc/aten/backends/mthreads/mudnn_copy.cc`):
 - Strided copies and dtype casts use `mudnn`'s `Unary::IDENTITY` / `Unary::CAST`
 - Handles both in a single device pass
 - Without this, `copy_`/`clone`/`contiguous` would reach the CUDA `DispatchStub` and fail
@@ -225,16 +269,16 @@ A fully broadcast input is materialized before a multi-dim reduction to avoid th
 
 ### Manual S5000 validation
 
-MUSA has no CI runner (no `.github/configs/musa.yml` config exists), so all tests are manual. The platform status is **Experimental** (see [`docs/reference/compatibility.md`](../../reference/compatibility.md) line 31).
+MUSA has no CI runner (no `.github/configs/mthreads.yml` config exists), so all tests are manual. The platform status is **Experimental** (see [`docs/reference/compatibility.md`](../../reference/compatibility.md) line 31).
 
 The native RNG and hybrid FlagGems implementation were measured on 2026-08-17 on an eight-device Moore Threads MTT S5000 host. Device 0 reported capability 3.1, 60 multiprocessors, and 85,813,358,592 bytes of memory. The environment used CPU PyTorch 2.10.0, the installed `/usr/local/musa` toolkit (`mudnn` v3300), FlagGems 5.0.2, and the vendor `flagtree-0.5.0+mthreads3.1` wheel (Triton 3.1.0, backend `mthreads`). Results:
 
-- `pytest tests/integration/test_amp.py -v`: **25 passed** in 9.00 seconds. Both FP16 and BF16 passed lower-precision matmul/linear/convolution, float32 and promote policies, nested state, mutable non-finite unscale, finite scale growth, overflow backoff, optimizer-step skipping, and autocast/GradScaler training.
+- `pytest tests/integration/test_amp.py -v` (now `test_amp_contract.py -m amp`): **25 passed** in 9.00 seconds. Both FP16 and BF16 passed lower-precision matmul/linear/convolution, float32 and promote policies, nested state, mutable non-finite unscale, finite scale growth, overflow backoff, optimizer-step skipping, and autocast/GradScaler training.
 - `pytest tests/integration/ops/test_rng_dispatch.py -m "main_ops" -v`: the unified RNG suite passed, including explicit generators, state round trips, `torch.manual_seed`, full-width int64 ranges, native dropout, shared native/FlagGems reservation ordering, and multi-device sequence isolation. MUSA-only generator and reservation cases are selected by the `musa` mark.
 - `pytest tests/integration/ops/test_musa_dispatch.py -v`: **89 passed** in 36.31 seconds.
 - `pytest tests/unit/test_vendor_routing.py tests/unit/test_musa_rng_bridge.py -v`: **24 passed** in 2.19 seconds.
-- `pytest tests/integration/ops/test_musa_flaggems.py -q`: **2 passed** in 5.33 seconds with `FLAGOS_USE_FLAGGEMS=1`. The test instruments and observes all seven selected Python callables (`all`, `all.dims`, `any`, `any.dims`, `repeat_interleave.Tensor`, `index_add`, and `index_add_`) on `flagos:0`, verifies CPU-equivalent outputs including duplicate indices, and executes FlagGems `randn` on `flagos:0` between native `rand` calls. Repeating the sequence after `torch.flagos.manual_seed(20260817)` reproduces all three outputs and confirms two shared C++ generator reservations.
-- Native and hybrid suites ran in separate pytest processes. Backend configuration is cached by the process-static C++ `BackendTable()`, so changing `FLAGOS_USE_FLAGGEMS` after a native import cannot switch the active routes.
+- `pytest tests/integration/ops/test_musa_flaggems.py -q`: **2 passed** in 5.33 seconds with `FLAGOS_USE_FLAGGEMS=1`. The test instruments and observes all seven selected Python callables (`all`, `all.dims`, `any`, `any.dims`, `repeat_interleave.Tensor`, `index_add`, and `index_add_`) on `flagos:0`, verifies CPU-equivalent outputs including duplicate indices, and executes FlagGems `randn` on `flagos:0` between native `rand` calls. Repeating the sequence after `torch.flagos.manual_seed(20260817)` reproduces all three outputs and confirms two shared C++ generator reservations. That file has since been split: its route-instrumentation case is now the platform-neutral `tests/integration/flaggems/` suite, and the shared-reservation case is `tests/integration/ops/test_musa_flaggems_device.py`.
+- Native and hybrid suites ran in separate pytest processes. Backend configuration is cached by the process-static C++ `BackendTable()`, so changing the conf the process resolved after a native import cannot switch the active routes.
 - The MThreads driver obtained the same nonzero raw `musaStream_t` that native mudnn/muRAND uses, so native and FlagGems launches share the torch-fl stream. In the `torch.compile` path this handle comes from `torch_fl.compile.flagtree_shim.get_musa_current_raw_stream()`, without consulting the `torch_musa` plugin.
 
 The generic `triton` 3.7.1 installation remains unsuitable because it does not ship the MThreads backend. FlagGems stochastic ATen routing is intentionally still native-first; the end-to-end FlagGems RNG evidence comes from its real `flag_gems.ops.randn.randn` kernel and the shared reservation bridge, not an expanded RNG dispatcher route.
@@ -262,7 +306,7 @@ correlation IDs: the former draws flow arrows and the latter attributes device t
 Run the focused hardware test on an MTT S5000 host:
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 ACCELERATOR=musa \
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 FLAGOS_ACCELERATOR=musa \
 LD_LIBRARY_PATH=/usr/local/musa/lib:$LD_LIBRARY_PATH \
 pytest tests/integration/test_profiler_musa.py -q
 ```
@@ -273,8 +317,8 @@ metadata, and a valid Chrome trace JSON document. The same run exposed torch ext
 captured device events. CPU-only Kineto builds may not invoke the PrivateUse1 resolver, so this is
 an MUPTI device-timeline validation rather than a claim of full torch-cuda profiler parity.
 
-Useful diagnostics are `FLAGOS_MUPTI_DEBUG=1` for activity setup and session lifecycle logging and
-`FLAGOS_MUPTI_LIBRARY=/path/to/libmupti.so` to select a specific MUPTI library. MUPTI subscriber
+Useful diagnostics are `FLAGOS_TRACE=1` for activity setup and session lifecycle logging and
+`FLAGOS_TRACER_LIBRARY=/path/to/libmupti.so` to select a specific MUPTI library. MUPTI subscriber
 ownership remains process-global; an external MUSA profiling tool may therefore reject a concurrent
 `torch.profiler` session. `torch.compile` with the vendor FlagTree runtime is
 validated separately below; a stock Triton wheel remains insufficient for MUSA.
@@ -293,10 +337,9 @@ the vendor MThreads driver normally reads device availability, current device,
 capability, and the raw stream from `torch_musa`, and
 `torch_fl.compile.flagtree_shim` rebinds those lookups onto its own runtime
 before the first Triton driver is created. The plugin may remain installed on
-disk — `torch_fl` never imports its `__init__`, and with
-`FLAGOS_USE_FLAGGEMS=1` it publishes a small compatibility surface under that
-module name for FlagGems backend discovery, which is `torch_fl`'s own code
-rather than the vendor plugin. See
+disk — `torch_fl` never imports its `__init__`, and `torch_fl` publishes a small
+compatibility surface under that module name for FlagGems backend discovery,
+which is `torch_fl`'s own code rather than the vendor plugin. See
 [torch-compile-integration.md](../../architecture/torch-compile-integration.md)
 for why the plugin cannot coexist with `torch_fl`.
 
@@ -311,7 +354,7 @@ Use a process with the vendor runtime before running the focused compile tests:
 ```bash
 PYTHONPATH=/path/to/flagtree-mthreads-runtime:$PWD \\
 LD_LIBRARY_PATH=/path/to/flagtree-mthreads-runtime/triton/_C:/usr/local/musa/lib:$LD_LIBRARY_PATH \\
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 ACCELERATOR=musa FLAGOS_USE_FLAGTREE=1 \\
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 FLAGOS_ACCELERATOR=musa FLAGOS_USE_FLAGTREE=1 \\
 pytest tests/integration/test_compile.py -v
 ```
 
@@ -331,29 +374,39 @@ SDK, PyTorch, or FlagTree combinations.
 
 ### FlagGems runtime prerequisite
 
-The wheel compiles the narrow FlagGems Python dispatcher set, but a generic Triton wheel does not imply MUSA kernel support. Use the vendor `flagtree-0.5.0+mthreads3.1` wheel compatible with FlagGems 5.0.2 and expose its `triton` package and `triton/_C` directory to the process. The measured setup used:
+A generic Triton wheel does not imply MUSA kernel support. Use a FlagTree wheel
+that ships the `mthreads` backend and a FlagGems revision that matches it; the
+measured combination for the routing above is `flagtree 0.6.2a3+mthreads3.6`
+(Triton 3.6.0) with FlagGems `5.4.0rc2.post1` installed from source. Install
+FlagGems with `--no-deps` so its `triton` dependency does not replace FlagTree's
+wheel:
 
 ```bash
-PYTHONPATH=/path/to/flagtree-runtime:$PWD \
-LD_LIBRARY_PATH=/path/to/flagtree-runtime/triton/_C:/path/to/flagtree-runtime/triton:$CONDA_PREFIX/lib:/usr/local/musa/lib \
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 FLAGOS_USE_FLAGGEMS=1 ACCELERATOR=musa \
-pytest tests/integration/ops/test_musa_flaggems.py -q
+python3 -m pip install "flagtree===0.6.2a3+mthreads3.6" \
+    --index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple
+pip install --no-deps -e /path/to/FlagGems
 ```
 
-If that vendor compiler/runtime is unavailable, keep `FLAGOS_USE_FLAGGEMS` unset and use `backends_musa.conf`; native mudnn/muRAND and CPU fallback remain usable.
+The full procedure, including the environment variables the MUSA CI job sets, is
+in [flaggems-setup.md](flaggems-setup.md). Because the MUSA wheel registers the
+whole FlagGems Python operator set on PrivateUse1, no dispatcher subset has to be
+selected at build time and there is no `FLAGOS_USE_FLAGGEMS` opt-in to set: the
+generated `backends_mthreads.conf` already decides the routing, and native
+mudnn/muRAND plus CPU fallback remain usable for the ops it sends to `musa` or
+`none`.
 
 ## Build without native kernels
 
 To build the runtime layer only (device/memory/stream support) with no native operator kernels:
 
 ```bash
-ACCELERATOR=musa MUSA_KERNEL=OFF pip install --no-build-isolation -v -e .
+FLAGOS_ACCELERATOR=musa FLAGOS_BUILD_VENDOR=OFF pip install --no-build-isolation -v -e .
 ```
 
 All compute ops will fall back to CPU. This mode is useful for testing the runtime layer in isolation.
 
 ## Reference Documentation
 
-- [Codegen source](../../../scripts/codegen_mudnn.py): category-driven kernel generation for `mudnn`
+- [Codegen source](../../../scripts/codegen/codegen_mudnn.py): category-driven kernel generation for `mudnn`
 - [Compatibility matrix](../../reference/compatibility.md): platform status and limitations
 - [Environment variables](../../reference/environment-variables.md): runtime environment variables and backend selection

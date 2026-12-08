@@ -7,7 +7,10 @@
 #include "strided_ops.h"
 #include "generated/ops.h"
 
+#include <ATen/EmptyTensor.h>
 #include <ATen/native/Resize.h>
+#include <c10/core/Allocator.h>
+#include <c10/core/DeviceGuard.h>
 #include <ATen/ops/transpose_native.h>
 #include <ATen/ops/permute_native.h>
 #include <ATen/ops/select_native.h>
@@ -20,6 +23,10 @@
 #include <ATen/ops/t_native.h>
 #include <ATen/ops/unbind_native.h>
 #include <ATen/ops/unfold_native.h>
+#include <ATen/ops/_conj_native.h>
+#include <ATen/ops/_neg_view_native.h>
+#include <ATen/ops/view_as_real_native.h>
+#include <ATen/ops/view_as_complex_native.h>
 
 namespace at::native::flagos {
 
@@ -36,12 +43,80 @@ at::Tensor as_strided(
   return at::native::as_strided_tensorimpl(self, int_size, int_stride, int_offset);
 }
 
+namespace {
+
+// Grow `self`'s storage to hold `size` contiguous elements, the way
+// at::native::maybe_resize_storage_cpu does -- except for how the old contents
+// are moved.
+//
+// Reaching at::native::resize_ with a flagos tensor lands in
+// maybe_resize_storage_cpu -> resize_bytes_cpu. That helper allocates the new
+// block through the storage's own allocator, which is correct here (a flagos
+// storage carries the PrivateUse1 allocator), but then moves the existing
+// bytes with a **host** memcpy: `libtorch_cpu.so+0x2164723: call memcpy@plt`,
+// called from resize_bytes_cpu+0x168 (objdump, plus the SIGSEGV register dump
+// in /tmp/bt_segv2.py). The bytes of a flagos storage live in HBM, so the
+// first load of that copy faults. It is why growing a tensor that already has
+// content segfaults while growing one from empty does not -- with an empty new
+// shape the helper returns before it allocates or copies anything, and a
+// shrink or an unchanged shape never gets that far.
+//
+// CUDA does not have this problem because it has its own Resize.h with
+// maybe_resize_storage_cuda / resize_bytes_cuda, which performs that copy with
+// cudaMemcpy. This is the same two steps -- allocate, then move the bytes
+// through the backend -- written with the allocator's copy_data, which is the
+// device memcpy (CachingDeviceAllocator::copy_data -> MemcpyDeviceToDevice).
+//
+// Called before at::native::resize_ so that the shape update ATen performs
+// afterwards finds the storage already large enough and never enters
+// resize_bytes_cpu.
+void maybe_resize_storage_flagos(const at::Tensor& self, c10::IntArrayRef size) {
+  auto* self_ = self.unsafeGetTensorImpl();
+  const size_t new_size_bytes = at::detail::computeStorageNbytesContiguous(
+      size,
+      self_->dtype().itemsize(),
+      static_cast<size_t>(self_->storage_offset()));
+  // A zero-element requirement needs no storage, and computing one from a
+  // non-zero storage_offset would be wrong for it (ATen bails on the same
+  // condition -- on the new numel -- in maybe_resize_storage_cpu).
+  if (new_size_bytes == 0) {
+    return;
+  }
+  const c10::Storage& storage = self_->unsafe_storage();
+  TORCH_CHECK(storage, "Cannot resize a flagos tensor that has no storage");
+  if (new_size_bytes <= storage.nbytes()) {
+    return;
+  }
+  c10::StorageImpl* storage_impl = storage.unsafeGetStorageImpl();
+  TORCH_CHECK(
+      storage_impl->resizable(), "Trying to resize storage that is not resizable");
+  c10::Allocator* allocator = storage_impl->allocator();
+  TORCH_CHECK(
+      allocator != nullptr, "Trying to resize storage without an allocator");
+  // The block pool resolves the device to allocate from at call time, from the
+  // current one, and allocate() installs no guard of its own -- empty_strided
+  // pays for the same guard. Growth is rare enough that the guard costs
+  // nothing measurable here.
+  const c10::DeviceGuard device_guard(self.device());
+  c10::DataPtr new_data = allocator->allocate(new_size_bytes);
+  if (storage.nbytes() > 0) {
+    allocator->copy_data(new_data.get(), storage.data(), storage.nbytes());
+  }
+  storage_impl->set_data_ptr_noswap(std::move(new_data));
+  storage_impl->set_nbytes(new_size_bytes);
+}
+
+} // namespace
+
 const at::Tensor& resize_(
     const at::Tensor& self,
     c10::SymIntArrayRef size,
     ::std::optional<at::MemoryFormat> memory_format) {
-  return at::native::resize_(
-      self, C10_AS_INTARRAYREF_SLOW(size), memory_format);
+  auto int_size = C10_AS_INTARRAYREF_SLOW(size);
+  // Grow on the device first: at::native::resize_ is the CPU implementation,
+  // and growing from inside it host-memcpys the device contents (see above).
+  maybe_resize_storage_flagos(self, int_size);
+  return at::native::resize_(self, int_size, memory_format);
 }
 
 at::Tensor _reshape_alias(
@@ -137,79 +212,100 @@ at::Tensor t(const at::Tensor& self) {
   return at::native::unbind(self, dim);
 }
 
-// View ops are pure metadata (stride) operations; they route through the
-// generated dispatchers but need a backend kernel registered. Register them
-// for the Ascend backend so the generated wrappers in register.inc resolve.
+// _conj / _neg_view are the lazy math-bit views: an alias of self carrying the
+// Conjugate / Negative bit, with storage untouched. Like alias() they are pure
+// metadata and need no vendor kernel, but a view op cannot reach cpu_fallback --
+// storage is not shareable across devices -- so without a backend registration
+// the dispatcher raises "_conj: backend not registered", and every path that
+// resolves a math bit (copy_, clone, contiguous, resolve_conj / resolve_neg)
+// fails with it. at::native:: avoids re-dispatching back through PrivateUse1.
+at::Tensor _conj(const at::Tensor& self) {
+  return at::native::_conj(self);
+}
+
+at::Tensor _neg_view(const at::Tensor& self) {
+  return at::native::_neg_view(self);
+}
+
+// view_as_real / view_as_complex reinterpret the last dimension as a complex
+// scalar (or the reverse) without touching storage: sizes, strides and dtype are
+// recomputed in at::native's ComplexHelper.h and the result is built over self's
+// own storage. There is no topsaten entry point for either and there cannot be
+// one -- the op moves no data -- so scripts/codegen/codegen_gcu.py cannot
+// generate a kernel for them (every category template ends in a topsaten::
+// call) and lists them in METADATA_OPS instead, which is what puts them in
+// gcu_register.inc and routes them here.
+//
+// Registering them matters beyond coverage: a view op that reaches cpu_fallback
+// is *copied*, so the result silently stops aliasing the input, and the Qwen-
+// Image RoPE path calls each of these 488 times per denoise step (19.3 ms and
+// 18.5 ms per call at (1, 4096, 24, 128) -- the two largest remaining host
+// round trips on the S60). Like the ops above, at::native:: avoids
+// re-dispatching back through PrivateUse1 into this same kernel.
+//
+// No dtype guard: the complex reinterpretation is metadata, so it is correct for
+// every real dtype the dispatcher accepts, and the tensor stays on flagos.
+at::Tensor view_as_real(const at::Tensor& self) {
+  return at::native::view_as_real(self);
+}
+
+at::Tensor view_as_complex(const at::Tensor& self) {
+  return at::native::view_as_complex(self);
+}
+
+// The selected platform registrations make these metadata kernels reachable
+// through the shared PrivateUse1 wrappers.
+#define FLAGOS_REGISTER_METADATA_VIEW_OPS(device)                             \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      TransposeIntFn, transpose_int_dispatcher, device, transpose_int)        \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      PermuteFn, permute_dispatcher, device, permute)                         \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      SelectIntFn, select_int_dispatcher, device, select_int)                 \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      SliceTensorFn, slice_tensor_dispatcher, device, slice_tensor)           \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      SqueezeFn, squeeze_dispatcher, device, squeeze)                         \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      SqueezeDimFn, squeeze_dim_dispatcher, device, squeeze_dim)              \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      UnsqueezeFn, unsqueeze_dispatcher, device, unsqueeze)                   \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      PrivUnsafeViewFn, priv_unsafe_view_dispatcher, device, unsafe_view)     \
+  REGISTER_IMPL_TO_DISPATCHER(DetachFn, detach_dispatcher, device, detach)    \
+  REGISTER_IMPL_TO_DISPATCHER(TFn, t_dispatcher, device, t)                   \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      UnbindIntFn, unbind_int_dispatcher, device, unbind_int)                 \
+  REGISTER_IMPL_TO_DISPATCHER(AliasFn, alias_dispatcher, device, alias)       \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      PrivConjFn, priv_conj_dispatcher, device, _conj)                        \
+  REGISTER_IMPL_TO_DISPATCHER(                                                \
+      PrivNegViewFn, priv_neg_view_dispatcher, device, _neg_view)
+
+FLAGOS_REGISTER_METADATA_VIEW_OPS(Backend::kAscend)
+FLAGOS_REGISTER_METADATA_VIEW_OPS(Backend::kTsingMicro)
+#if defined(USE_MPS)
+// Qwen3.5 repeatedly reshapes and slices attention tensors. These operations
+// only update sizes, strides and storage offsets, so their MPS route returns a
+// view of the shared Metal buffer rather than a CPU copy. The MPS registration
+// file claims the same metadata-only subset below.
+FLAGOS_REGISTER_METADATA_VIEW_OPS(Backend::kApple)
+#endif
+
+#undef FLAGOS_REGISTER_METADATA_VIEW_OPS
+
+// Enflame's routed wrappers use the same metadata kernels as the shared claims
+// in the generated register_ops.inc.
 REGISTER_IMPL_TO_DISPATCHER(
-    TransposeIntFn,
-    transpose_int_dispatcher,
-    Backend::kAscend,
-    transpose_int)
+    ViewAsRealFn,
+    view_as_real_dispatcher,
+    Backend::kEnflame,
+    view_as_real)
 
 REGISTER_IMPL_TO_DISPATCHER(
-    PermuteFn,
-    permute_dispatcher,
-    Backend::kAscend,
-    permute)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    SelectIntFn,
-    select_int_dispatcher,
-    Backend::kAscend,
-    select_int)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    SliceTensorFn,
-    slice_tensor_dispatcher,
-    Backend::kAscend,
-    slice_tensor)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    SqueezeFn,
-    squeeze_dispatcher,
-    Backend::kAscend,
-    squeeze)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    SqueezeDimFn,
-    squeeze_dim_dispatcher,
-    Backend::kAscend,
-    squeeze_dim)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    UnsqueezeFn,
-    unsqueeze_dispatcher,
-    Backend::kAscend,
-    unsqueeze)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    PrivUnsafeViewFn,
-    priv_unsafe_view_dispatcher,
-    Backend::kAscend,
-    unsafe_view)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    DetachFn,
-    detach_dispatcher,
-    Backend::kAscend,
-    detach)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    TFn,
-    t_dispatcher,
-    Backend::kAscend,
-    t)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    UnbindIntFn,
-    unbind_int_dispatcher,
-    Backend::kAscend,
-    unbind_int)
-
-REGISTER_IMPL_TO_DISPATCHER(
-    AliasFn,
-    alias_dispatcher,
-    Backend::kAscend,
-    alias)
+    ViewAsComplexFn,
+    view_as_complex_dispatcher,
+    Backend::kEnflame,
+    view_as_complex)
 
 } // namespace at::native::flagos

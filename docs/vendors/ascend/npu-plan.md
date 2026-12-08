@@ -3,7 +3,7 @@
 > Drafted: 2026-07-20
 > Machine: Ascend 910 (8×, CANN 9.0.0, aarch64)
 > Target: **both inference and training**
-> Primary approach: **aclnn codegen first**, with FlagGems/triton-ascend and a CPU fallback as backup
+> Primary approach: **aclnn codegen first**, with FlagGems (on FlagTree) and a CPU fallback as backup
 
 ## 0. Conclusions up front
 
@@ -24,7 +24,7 @@
 
 ## 1. Why aclnn codegen
 
-On the CUDA side, `scripts/codegen_ops.py` generates 3429 boxing fallbacks
+On the CUDA side, `scripts/codegen/codegen_ops.py` generates 3429 boxing fallbacks
 (`cuda_kernels.cc`) from `native_functions.yaml`: rewrite a flagos tensor's metadata, then
 forward to `at::xxx` (the native CUDA kernel).
 
@@ -56,7 +56,7 @@ bulk from an `aten→aclnn` mapping table plus per-category templates.
 | Internal dispatcher | `csrc/aten/dispatcher.h` (`REGISTER_IMPL_TO_DISPATCHER(..., Backend::kAscend, ...)`) | ✅ usable |
 | Hand-written operators | `backends/ascend/*.cc` (33: mm/bmm/add/mul/cat/embedding/softmax/sum/nll_loss/index/…) | ⚠️ dangling headers; needs fixing |
 | Backend selection config | `torch_fl/configs/backends_ascend.conf` (per-op `flaggems\|ascend`) | ✅ usable |
-| codegen framework | `scripts/codegen_ops.py` + `generated/name_map.json` (authoritative symbol naming) | ✅ skeleton is reusable |
+| codegen framework | `scripts/codegen/codegen_ops.py` + `generated/name_map.json` (authoritative symbol naming) | ✅ skeleton is reusable |
 | Runtime (stream/allocator/device) | `csrc/runtime/accelerator/ascend/` | ✅ exists |
 
 ## 3. Approach (layered; backend chosen per op via the conf)
@@ -66,9 +66,11 @@ uncovered falls back to CPU automatically:
 
 1. **aclnn codegen (primary)** — covers the regular operators (elementwise, unary math,
    reductions, the matmul family). Goal: grow the hand-written 33 into the hundreds.
-2. **FlagGems / triton-ascend (secondary)** — fused operators and hot spots where Triton both
-   compiles and runs faster (the `_patch_flaggems_codegen_config` and `patch_triton_ascend.py`
-   infrastructure already exists).
+2. **FlagGems on FlagTree (secondary)** — fused operators and hot spots where Triton both
+   compiles and runs faster. The Triton build is FlagTree's Ascend 3.5 line, wired up by the
+   in-repo `torch_fl/compile/flagtree_ascend_policy.py`; ops the compiler rejects stay on
+   tier 1, and a float64 call escaping to FlagGems is caught at runtime by
+   `FlagGemsRejectsDtype` (`csrc/aten/common.cc`).
 3. **CPU fallback** — the long tail and rarely used operators, explicitly flagged as known
    performance costs.
 
@@ -100,7 +102,7 @@ uncovered falls back to CPU automatically:
   `fn_type` / `dispatcher`) and `name_map.json` as the naming authority.
 - **Add** an ascend-specific emitter: it emits an aclnn body rather than a boxing body, and its
   input is an `aten→aclnn` mapping table (a new file, e.g. `torch_fl/ascend_aclnn_map.json`)
-  rather than `backends_cuda.conf`.
+  rather than `backends_nvidia.conf`.
 - Output lands in `csrc/aten/backends/ascend/generated/`, picked up by the `ASCEND_KERNEL` glob
   in `csrc/CMakeLists.txt`.
 

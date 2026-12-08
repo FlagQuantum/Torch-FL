@@ -8,7 +8,7 @@
 
 ## 1. Why the CUDA codegen cannot be copied
 
-On the CUDA side, `scripts/codegen_ops.py` generates `generated/cuda_kernels.cc` whose kernel
+On the CUDA side, `scripts/codegen/codegen_ops.py` generates `generated/cuda_kernels.cc` whose kernel
 body is a single `at::op(args)` — `DeviceBoxingGuard` rewrites the device metadata of a flagos
 (PrivateUse1) tensor to CUDA, reusing PyTorch's already-registered CUDA kernel directly. That
 shortcut does not exist on Ascend:
@@ -46,12 +46,19 @@ codegen is organized around **categories**.
   make `GetBackendForOp` route that op to the `kAscend` slot at runtime. The codegen also writes
   the generated operators into that conf.
 
+With Native Host enabled, eligible ACLNN operators prepare their arguments and workspace on the
+calling thread and enqueue one C++ submission on the default stream. CANN owns the PTA executor
+lookup used by the vendor's eager path. Transfers, events, FlagGems launches, and raw stream access
+wait for earlier host submissions so they keep their stream order. Custom streams and blocking
+execution submit the operators directly.
+
 ## 3. Output location and build
 
 Generated file: `csrc/aten/backends/ascend/generated/ascend_kernels.cc`
 
-- That path is already excluded automatically from non-ascend builds by `csrc/CMakeLists.txt`
-  (`if(NOT ASCEND_KERNEL) EXCLUDE ".*/aten/backends/ascend/.*"`); no new CMake rule is needed.
+- That path is already excluded automatically from non-ascend builds by the
+  `FLAGOS_BUILD_VENDOR` gate in `csrc/CMakeLists.txt` (which keeps only the
+  `FLAGOS_ACCELERATOR` vendor's backend directory); no new CMake rule is needed.
 - Includes:
   ```cpp
   #include "../../../generated/ops.h"   // Fn typedefs + DECLARE_DISPATCHER
@@ -117,7 +124,7 @@ hardware):
 | `softmax_fwd` | Tensor + `int64 dim` + half_to_float | input shape; half_to_float→float | `aclnn<Name>(self, dim, out)` |
 | `reduce_all` | Tensor (whole-tensor reduction) | bool scalar | `aclnn<Name>(flat, dim_list, false, out)` (flatten to 1-D and reduce) |
 | `reduce_sum_dtype` | Tensor + `OptionalIntArrayRef dim` + keepdim + optional dtype | reduced along dim, dtype promoted | `aclnn<Name>(self, dims, keepdim, aclDataType, out)` |
-| `reduce_mean_dtype` | same as above | same as above | `aclnnMeanV2(self, dims, keepdim, int32 dtype, out)` |
+| `reduce_mean_dtype` | same as above | reduced along dim, with optional output dtype | `aclnnMean(self, dims, keepdim, aclDataType, out)` |
 | `adaptive_avg_pool2d` | self + `SymInt[2] output_size` | leading dims + output_size; **NCHW format** | `aclnn<Name>(self, outSize, out)` |
 | `avg_pool2d` | self + k/stride/pad + ceil/countPad + divOverride | pooling formula; **NCHW format** | `aclnn<Name>(self, k, s, p, ceil, cntPad, div, cubeType, out)` |
 | `max_pool2d_indices` | self + k/stride/pad/dil + ceil | **tuple(out, int64 indices)**, pooling formula | `aclnn<Name>(self, k, s, p, dil, ceil, out, idx)` |
@@ -319,7 +326,7 @@ path: sub, div, pow, and the rest.
   (e.g. `square`/`isnan`/`isfinite` are excluded automatically for lack of a dispatcher or a
   symbol).
 
-## 6. The generator, `scripts/codegen_ascend.py`
+## 6. The generator, `scripts/codegen/codegen_ascend.py`
 
 Structure:
 
@@ -331,7 +338,7 @@ Structure:
 - Reuses `codegen_ops.py:schema_to_cpp_name` so `XxxFn`/`xxx_dispatcher` align exactly with
   `ops.h`.
 
-Usage: `python scripts/codegen_ascend.py [--category unary] [--no-conf]` (default: all).
+Usage: `python scripts/codegen/codegen_ascend.py [--category unary] [--no-conf]` (default: all).
 
 Output:
 
@@ -342,12 +349,12 @@ Output:
 ## 7. Verification loop
 
 Build with
-`ACCELERATOR=ascend ASCEND_KERNEL=1 FLAGGEMS_PYTHON=1 CUDA_KERNEL=0 FLAGGEMS_KERNEL=0`, set
+`FLAGOS_ACCELERATOR=ascend FLAGOS_BUILD_VENDOR=1 FLAGOS_BUILD_FLAGGEMS=1 FLAGOS_BUILD_FLAGGEMS_CPP=0`, set
 `FLAGOS_BACKEND_CONFIG=torch_fl/configs/backends_ascend.conf`, and compare each op against CPU.
 51/51 pass (unary max_err≤4.4e-5, binary ≤4.7e-6, comparisons match exactly).
 
 **Note**: the full set of env vars must be passed explicitly at build time
-(`ACCELERATOR=ascend …`), or setup.py defaults to `ACCELERATOR=cuda` and the cmake configure stage
+(`FLAGOS_ACCELERATOR=ascend …`), or setup.py defaults to `FLAGOS_ACCELERATOR=cuda` and the cmake configure stage
 fails.
 
 ## 8. Related

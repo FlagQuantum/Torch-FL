@@ -12,114 +12,154 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.19 FATAL_ERROR)
 
-set(ACCELERATOR "cuda" CACHE STRING "Accelerator platform: cuda, metax, ascend, tsingmicro, dcu, gcu, musa, or bpu")
+string(TOUPPER "$ENV{FLAGOS_BUILD_BOXING}" _retired_boxing)
+if(FLAGOS_BUILD_BOXING OR _retired_boxing MATCHES "^(1|TRUE|YES|ON)$")
+  message(FATAL_ERROR "FLAGOS_BUILD_BOXING has been removed. Use the platform's default FlagGems or vendor build.")
+endif()
 
-# Directory inside the wheel holding a bundled forked libtorch, when the backend
-# ships one (see scripts/bundle_*_libtorch.sh). "lib" means "no separate bundle
-# dir": the CUDA backend drops its extra .so straight into torch_fl/lib/.
-# Set per backend below; consumed by cmake/FlagosRpath.cmake.
-set(FLAGOS_BUNDLE_LIBDIR "lib")
+set(FLAGOS_ACCELERATOR "cuda" CACHE STRING "Accelerator platform: cuda, metax, ascend, tsingmicro, dcu, gcu, musa, kunlunxin, iluvatar, cambricon, or bpu")
+
 # Vendor driver/runtime dirs to embed in RUNPATH. Never bundled into the wheel
 # (a machine with the card has the driver), mirroring MetaX's /opt/maca.
 set(FLAGOS_VENDOR_RPATH_DIRS "")
 
-# Kernel build options (can be overridden via -D flags from setup.py)
-option(CUDA_KERNEL "Build CUDA kernel implementations" ON)
-option(FLAGGEMS_KERNEL "Build FlagGems C++ kernel wrappers (requires liboperators.so)" ON)
-option(FLAGGEMS_PYTHON "Build FlagGems Python kernel wrappers (calls via Python, no C++ linking)" ON)
-option(METAX_KERNEL "Build MetaX kernel implementations" OFF)
-option(ASCEND_KERNEL "Build Ascend kernel implementations" OFF)
-option(GCU_KERNEL "Build Enflame GCU (topsaten) kernel implementations" OFF)
-option(MUSA_KERNEL "Build Moore Threads MUSA kernel implementations (mudnn)" OFF)
+# The platform/build matrix, shared with setup.py: cmake/flagos_platforms.json.
+# Publishes FLAGOS_KERNEL_SWITCHES, FLAGOS_PLATFORM_LANGUAGES, the runtime source
+# dir, the USE_* macro, the platform-marker flag, the C10_CUDA flag and
+# FLAGOS_BUNDLE_LIBDIR -- the dir inside the wheel holding a bundled forked
+# libtorch when the backend ships one (see scripts/vendor/bundle_*_libtorch.sh);
+# "lib" means no separate bundle dir, the CUDA backend drops its extra .so
+# straight into torch_fl/lib/. Consumed by cmake/FlagosRpath.cmake. Also rejects
+# an unknown FLAGOS_ACCELERATOR.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/FlagosPlatforms.cmake)
 
-if(ACCELERATOR STREQUAL "ascend")
-  project(TORCH_FLAGOS CXX C)
-elseif(ACCELERATOR STREQUAL "metax")
-  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/MetaxEnv.cmake)
-  # Boxing mode ($ENV{FLAGOS_METAX_BOXING}=1): reuse the generated CUDA boxing
-  # kernels (csrc/aten/generated/cuda_kernels.cc, host g++, no mxcc) that
-  # dispatch PrivateUse1 -> CUDA into maca's libtorch_cuda.so, instead of the
-  # hand-written mxcc .cu kernels under backends/metax/. Keeps the MetaX SDK
-  # runtime + cu-bridge headers path (no nvcc / project(...CUDA)).
-  if(DEFINED ENV{FLAGOS_METAX_BOXING} AND NOT "$ENV{FLAGOS_METAX_BOXING}" STREQUAL "0")
-    set(FLAGOS_METAX_BOXING ON)
+# Which platform this build is, asked once: both spellings are accepted, because
+# FLAGOS_ACCELERATOR carries whichever the build was invoked with (`cuda` or its
+# vendor `nvidia`, `mps` or `apple`, or a vendor that is another platform's id
+# alias, `metax`). Every gate below reads these instead of comparing the raw
+# variable, which held for one spelling only -- a lane on the vendor name fell
+# through to the CUDA branch, or skipped its own.
+macro(_flagos_resolve_platforms)
+  foreach(_name ascend metax enflame tsingmicro dcu kunlunxin iluvatar mps cuda ppu
+               mthreads musa gcu bpu hygon nvidia thead apple cambricon)
+    string(JSON _name_vendor ERROR_VARIABLE _name_err GET
+           "${_flagos_platforms}" accelerators "${_name}" vendor)
+    if(_name_err)
+      # A vendor name with no row of its own (drobotics) is nobody's spelling.
+      set(_name_vendor "")
+    endif()
+    set(_flagos_is_${_name} FALSE)
+    if(FLAGOS_ACCELERATOR STREQUAL "${_name}"
+       OR FLAGOS_PLATFORM_ID STREQUAL "${_name}"
+       OR (NOT _name_vendor STREQUAL ""
+           AND FLAGOS_PLATFORM_VENDOR STREQUAL "${_name_vendor}"))
+      set(_flagos_is_${_name} TRUE)
+    endif()
+  endforeach()
+endmacro()
+_flagos_resolve_platforms()
+
+# Kernel build options (can be overridden via -D flags from setup.py).
+# Chip selection is FLAGOS_ACCELERATOR's job alone -- there are no per-chip switches.
+#
+# A -D on the command line lands in the cache before option() runs, so this loop
+# is the last point at which an explicit request can still be told apart from the
+# option() default. flagos_apply_platform_kernel_policy() below uses it to refuse
+# a contradictory -D. SDK probes below resolve optional kernel availability
+# before the ATen targets and the build record are generated.
+foreach(_switch IN LISTS FLAGOS_KERNEL_SWITCHES)
+  if(DEFINED ${_switch})
+    set(${_switch}_EXPLICIT TRUE)
   endif()
-  if(FLAGOS_METAX_BOXING)
-    set(METAX_KERNEL OFF CACHE BOOL "Build MetaX kernel implementations" FORCE)
-  else()
-    set(METAX_KERNEL ON CACHE BOOL "Build MetaX kernel implementations" FORCE)
+endforeach()
+unset(_switch)
+
+option(FLAGOS_BUILD_VENDOR "Build the FLAGOS_ACCELERATOR vendor's native kernels (no-op where the vendor ships none)" ON)
+option(FLAGOS_BUILD_FLAGGEMS "Build FlagGems Python kernel wrappers (calls via Python, no C++ linking)" ON)
+option(FLAGOS_BUILD_FLAGGEMS_CPP "Build FlagGems C++ kernel wrappers (requires liboperators.so)" ON)
+option(FLAGOS_BUILD_TILEOPS "Build TileOPs kernel wrappers (calls via Python, no C++ linking)" ON)
+option(FLAGOS_NATIVE_HOSTS "Enable compiled original FlagGems host routing" OFF)
+
+# Pin one kernel build switch for the accelerator selected below.
+#
+# A pin is a property of the platform, not a default, so an explicit -D asking
+# for the other value is a hard error rather than something to override: there is
+# nothing in this toolchain an "on" could link against, and setup.py refuses the
+# same combination (the pins live in cmake/flagos_platforms.json).
+function(flagos_pin_build_switch name value doc reason)
+  if(${name}_EXPLICIT)
+    if(NOT "${${name}}" STREQUAL "${value}")
+      message(FATAL_ERROR
+        "-D${name}=${${name}} is not possible with FLAGOS_ACCELERATOR=${FLAGOS_ACCELERATOR}: "
+        "${reason}, so this build always has ${name}=${value}")
+    endif()
   endif()
-  set(CUDA_KERNEL OFF CACHE BOOL "Build CUDA kernel implementations" FORCE)
-  # FlagGems C++ dispatch (kFlagOs) needs liboperators.so. FlagGems can be built
-  # for MetaX (cpp/ -DFLAGGEMS_BACKEND=MACA), and its kernels reach the device
-  # through the same DeviceBoxingGuard the boxing path uses, so the C++ path
-  # works here too -- but only in boxing mode, and only when the caller points
-  # FlagGems_DIR/FLAGGEMS_DIR at a MACA-built FlagGems. Default stays OFF so a
-  # plain metax build needs no FlagGems.
-  if(NOT FLAGOS_METAX_BOXING)
-    set(FLAGGEMS_KERNEL OFF CACHE BOOL "Build FlagGems kernel implementations" FORCE)
-  elseif(NOT FLAGGEMS_KERNEL)
-    set(FLAGGEMS_KERNEL OFF CACHE BOOL "Build FlagGems kernel implementations" FORCE)
+  set(${name} ${value} CACHE BOOL "${doc}" FORCE)
+endfunction()
+
+# Resolve one accelerator's SDK/toolkit root into a CMake variable.
+#
+#   flagos_resolve_sdk_root(<out_var> <default_path> <vendor_env_name>...)
+#
+# Order: an explicit -D<out_var> (already set) wins, then the accelerator's
+# vendor-native environment variable(s), then the default.
+#
+# The environment names are the vendor's own: CUDA_HOME, ASCEND_HOME, MUSA_HOME,
+# TOPS_HOME, MACA_PATH/MACA_HOME, ROCM_PATH, PPU_SDK. Those are what a vendor's
+# set_env script writes, so they are the contract. No FLAGOS_-prefixed alias is
+# accepted -- one name per vendor, the vendor's.
+function(flagos_resolve_sdk_root out_var default_path)
+  if(DEFINED ${out_var} AND NOT "${${out_var}}" STREQUAL "")
+    return()
   endif()
-  # Self-contained wheel: forked libtorch bundled by
-  # scripts/bundle_maca_libtorch.sh (the maca runtime stays on the target).
-  set(FLAGOS_BUNDLE_LIBDIR "lib_maca")
-  project(TORCH_FLAGOS CXX C)
-elseif(ACCELERATOR STREQUAL "tsingmicro")
-  project(TORCH_FLAGOS CXX C)
-elseif(ACCELERATOR STREQUAL "dcu")
-  # Hygon DCU (DTK). The vendor torch wheel is a hipified build that registers
-  # its HIP kernels under the CUDA dispatch key (tensors report device type
-  # kCUDA), so the generated PrivateUse1 -> CUDA boxing kernels dispatch into
-  # libtorch_hip.so unchanged. DTK also ships a CUDA compatibility toolkit whose
-  # libcudart.so.12 is a thin shim over libgalaxyhip.so, so the runtime sources
-  # under csrc/runtime/accelerator/cuda/ compile as-is against host g++.
-  # No nvcc and no CUDA language: nothing outside backends/metax/ is a .cu.
-  set(CUDA_KERNEL OFF CACHE BOOL "Build CUDA kernel implementations" FORCE)
-  set(FLAGGEMS_KERNEL OFF CACHE BOOL "Build FlagGems kernel implementations" FORCE)
-  # Self-contained wheel: DTK's forked libtorch (libtorch_cpu.so carries hip
-  # symbols and needs libgalaxyhip.so.5) is bundled here by
-  # scripts/bundle_dcu_libtorch.sh. The DTK driver itself stays on the target.
-  set(FLAGOS_BUNDLE_LIBDIR "lib_dcu")
-  project(TORCH_FLAGOS CXX C)
-elseif(ACCELERATOR STREQUAL "gcu")
-  project(TORCH_FLAGOS CXX C)
-elseif(ACCELERATOR STREQUAL "musa")
-  # Moore Threads MUSA takes the native operator route (like Ascend/GCU), not
-  # CUDA boxing: the MUSA toolkit ships no CUDA runtime, so there is no vendor
-  # dispatch key to box into. The generated kernels call mudnn -- the vendor's
-  # torch-independent kernel library -- directly. FLAGGEMS_PYTHON remains a
-  # caller-controlled option so the same build can include the optional hybrid
-  # dispatchers without requiring the FlagGems C++ runtime.
-  set(MUSA_KERNEL ON CACHE BOOL "Build MUSA kernel implementations" FORCE)
-  set(CUDA_KERNEL OFF CACHE BOOL "Build CUDA kernel implementations" FORCE)
-  set(FLAGGEMS_KERNEL OFF CACHE BOOL "Build FlagGems kernel implementations" FORCE)
-  project(TORCH_FLAGOS CXX C)
-elseif(ACCELERATOR STREQUAL "bpu")
-  # D-Robotics RDK BPU. No CUDA runtime and no per-op kernels: the BPU executes
-  # whole compiled graphs, so eager ops fall back to CPU and acceleration comes
-  # from the torch.compile backend. Only the runtime layer (UCP allocator,
-  # device/stream stubs) is native, all plain host C++.
-  set(CUDA_KERNEL OFF CACHE BOOL "Build CUDA kernel implementations" FORCE)
-  set(FLAGGEMS_KERNEL OFF CACHE BOOL "Build FlagGems kernel implementations" FORCE)
-  project(TORCH_FLAGOS CXX C)
-else()
-  # PPU rides this branch: it has no accelerator value of its own because it is
-  # built against PPU_SDK/CUDA_SDK, so the CUDA boxing kernels apply unchanged
-  # (see the README's PPU section). It still needs its own bundle dir, since that
-  # libtorch is a local PPU build and not the upstream one. Detected by the SDK
-  # env vars, matching setup.py::_vendor_supplies_triton().
-  if(DEFINED ENV{PPU_SDK} OR DEFINED ENV{PPU_HOME})
-    set(FLAGOS_BUNDLE_LIBDIR "lib_ppu")
-    message(STATUS "PPU SDK detected: bundling libtorch into torch_fl/lib_ppu")
+  foreach(_flagos_sdk_candidate IN LISTS ARGN)
+    if(DEFINED ENV{${_flagos_sdk_candidate}}
+       AND NOT "$ENV{${_flagos_sdk_candidate}}" STREQUAL "")
+      set(${out_var} "$ENV{${_flagos_sdk_candidate}}" PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
+  set(${out_var} "${default_path}" PARENT_SCOPE)
+endfunction()
+
+# Apply the table's per-accelerator kernel defaults and pins. Done after
+# option() so the *_EXPLICIT loop above can still tell a -D from a default.
+flagos_apply_platform_kernel_policy()
+
+# Pre-project accelerator setup: the SDK/toolchain roots a project() call needs
+# before it runs nvcc, plus MetaX's MACA_PATH (reported in the SDK block below).
+if(_flagos_is_metax)
+  flagos_resolve_sdk_root(MACA_PATH "/opt/maca" MACA_PATH MACA_HOME)
+  # A MetaX image may carry only the driver: then there is no MACA toolkit to
+  # compile the vendor kernels against, and the FlagGems-only build falls back
+  # to the CUDA toolkit for the runtime sources. The image's CUDA_HOME is that
+  # toolkit. A MACA install keeps its own cu-bridge path untouched.
+  if(NOT EXISTS "${MACA_PATH}/tools/cu-bridge/include"
+     AND DEFINED ENV{CUDA_HOME}
+     AND EXISTS "$ENV{CUDA_HOME}/include/cuda_runtime.h")
+    set(CUDAToolkit_ROOT "$ENV{CUDA_HOME}")
   endif()
+endif()
+
+if(_flagos_is_cuda OR _flagos_is_ppu OR (_flagos_is_metax AND CUDAToolkit_ROOT))
+  # PPU builds against PPU_SDK/CUDA_SDK, so it rides the CUDA toolchain (CUDA
+  # boxing kernels, project(CUDA)); it differs only in the libtorch it bundles
+  # -- a local PPU build, not upstream's (FLAGOS_BUNDLE_LIBDIR from the table).
+  #
   # project(... CUDA) runs nvcc compiler-id before find_package(CUDAToolkit); conda
   # layouts need CUDAToolkit_ROOT (headers under targets/x86_64-linux/include).
+  #
+  # Only vendor names: CUDA_HOME for a cuda build, PPU_SDK's CUDA_SDK for a ppu
+  # build, CONDA_PREFIX for a conda toolkit. The existence check is what makes a
+  # candidate usable, so one that does not actually hold cuda_runtime.h falls
+  # through to the next.
   if(NOT CUDAToolkit_ROOT)
     if(DEFINED ENV{CUDA_HOME} AND EXISTS "$ENV{CUDA_HOME}/include/cuda_runtime.h")
       set(CUDAToolkit_ROOT "$ENV{CUDA_HOME}" CACHE PATH "CUDA toolkit root")
+    elseif(DEFINED ENV{PPU_SDK} AND EXISTS "$ENV{PPU_SDK}/CUDA_SDK/include/cuda_runtime.h")
+      set(CUDAToolkit_ROOT "$ENV{PPU_SDK}/CUDA_SDK" CACHE PATH "CUDA toolkit root")
     elseif(DEFINED ENV{CONDA_PREFIX} AND EXISTS "$ENV{CONDA_PREFIX}/targets/x86_64-linux/include/cuda_runtime.h")
       set(CUDAToolkit_ROOT "$ENV{CONDA_PREFIX}/targets/x86_64-linux" CACHE PATH "CUDA toolkit root")
     endif()
@@ -131,8 +171,15 @@ else()
       set(CMAKE_CUDA_COMPILER "${CUDAToolkit_ROOT}/bin/nvcc" CACHE FILEPATH "")
     endif()
   endif()
-  project(TORCH_FLAGOS CUDA CXX C)
+  if(_flagos_is_ppu)
+    message(STATUS "PPU build: CUDA toolchain + bundled PPU libtorch (${FLAGOS_BUNDLE_LIBDIR})")
+  endif()
 endif()
+
+# Per-platform kernel policy (why MetaX has no native kernels, why Ascend/GCU/MUSA
+# turn boxing off, why MUSA pins the vendor on, ...) is documented in the table,
+# cmake/flagos_platforms.json, next to the values it explains.
+project(TORCH_FLAGOS ${FLAGOS_PLATFORM_LANGUAGES})
 
 include(GNUInstallDirs)
 include(CheckCXXCompilerFlag)
@@ -141,10 +188,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(NOT ACCELERATOR STREQUAL "metax" AND NOT ACCELERATOR STREQUAL "ascend"
-   AND NOT ACCELERATOR STREQUAL "tsingmicro" AND NOT ACCELERATOR STREQUAL "dcu"
-   AND NOT ACCELERATOR STREQUAL "gcu" AND NOT ACCELERATOR STREQUAL "musa"
-   AND NOT ACCELERATOR STREQUAL "bpu")
+if("CUDA" IN_LIST FLAGOS_PLATFORM_LANGUAGES)
   set(CMAKE_CUDA_STANDARD 17)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 endif()
@@ -169,18 +213,10 @@ set(CMAKE_INSTALL_MESSAGE NEVER)
 
 set(Torch_DIR ${PYTORCH_INSTALL_DIR}/share/cmake/Torch)
 
-if(ACCELERATOR STREQUAL "ascend")
+if(_flagos_is_ascend)
   # Huawei CANN SDK
-  if(NOT ASCEND_HOME)
-    set(ASCEND_HOME "$ENV{ASCEND_HOME}")
-  endif()
-  if(NOT ASCEND_HOME)
-    set(ASCEND_HOME "/usr/local/Ascend/ascend-toolkit/latest")
-  endif()
+  flagos_resolve_sdk_root(ASCEND_HOME "/usr/local/Ascend/ascend-toolkit/latest" ASCEND_HOME)
   message(STATUS "Huawei CANN SDK path: ${ASCEND_HOME}")
-
-  set(ASCEND_KERNEL ON CACHE BOOL "Build Ascend kernel implementations" FORCE)
-  set(CUDA_KERNEL OFF CACHE BOOL "Build CUDA kernel implementations" FORCE)
 
   add_library(cuda_runtime_compat INTERFACE IMPORTED)
   set_target_properties(cuda_runtime_compat PROPERTIES
@@ -195,7 +231,7 @@ if(ACCELERATOR STREQUAL "ascend")
   if(NOT TARGET CUDA::nvToolsExt)
     add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
   endif()
-elseif(ACCELERATOR STREQUAL "tsingmicro")
+elseif(_flagos_is_tsingmicro)
   # TsingMicro Kuiper SDK
   set(KUIPER_ROOT "/usr/local/kuiper" CACHE PATH "Kuiper SDK root")
   message(STATUS "TsingMicro Kuiper SDK path: ${KUIPER_ROOT}")
@@ -216,23 +252,15 @@ elseif(ACCELERATOR STREQUAL "tsingmicro")
   if(NOT TARGET CUDA::nvToolsExt)
     add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
   endif()
-elseif(ACCELERATOR STREQUAL "dcu")
-  # Hygon DTK. DTK_ROOT defaults to /opt/dtk (ROCM_PATH is what env.sh exports).
-  if(NOT DTK_ROOT)
-    set(DTK_ROOT "$ENV{DTK_ROOT}")
-  endif()
-  if(NOT DTK_ROOT)
-    set(DTK_ROOT "$ENV{ROCM_PATH}")
-  endif()
-  if(NOT DTK_ROOT)
-    set(DTK_ROOT "/opt/dtk")
-  endif()
-  message(STATUS "Hygon DTK path: ${DTK_ROOT}")
+elseif(_flagos_is_dcu)
+  # Hygon DTK. ROCM_PATH is what the DTK env.sh exports.
+  flagos_resolve_sdk_root(ROCM_PATH "/opt/dtk" ROCM_PATH)
+  message(STATUS "Hygon DTK path: ${ROCM_PATH}")
 
   # DTK's CUDA compatibility toolkit. Its libcudart.so.12 is a shim over
   # libgalaxyhip.so -- the same runtime libtorch_hip.so uses -- so there is one
   # driver state, not two.
-  file(GLOB _DCU_CUDA_CANDIDATES "${DTK_ROOT}/cuda/cuda-*")
+  file(GLOB _DCU_CUDA_CANDIDATES "${ROCM_PATH}/cuda/cuda-*")
   set(DCU_CUDA_ROOT "")
   foreach(_cand IN LISTS _DCU_CUDA_CANDIDATES)
     if(EXISTS "${_cand}/include/cuda_runtime.h")
@@ -242,8 +270,8 @@ elseif(ACCELERATOR STREQUAL "dcu")
   endforeach()
   if(NOT DCU_CUDA_ROOT)
     message(FATAL_ERROR
-        "ACCELERATOR=dcu selected, but the DTK CUDA compatibility toolkit was "
-        "not found under ${DTK_ROOT}/cuda/. Set DTK_ROOT (or ROCM_PATH) to a "
+        "FLAGOS_ACCELERATOR=dcu selected, but the DTK CUDA compatibility toolkit was "
+        "not found under ${ROCM_PATH}/cuda/. Set ROCM_PATH (or ROCM_PATH) to a "
         "DTK installation that provides cuda-*/include/cuda_runtime.h.")
   endif()
   message(STATUS "DTK CUDA compatibility toolkit: ${DCU_CUDA_ROOT}")
@@ -268,24 +296,19 @@ elseif(ACCELERATOR STREQUAL "dcu")
   #   hip/lib, lib64         hip runtime
   #   aillvm/lib             libomp.so
   #   .hyhal/rocm_smi/lib    librocm_smi64.so.2
-  # Keep in sync with VENDOR_RPATH in scripts/bundle_dcu_libtorch.sh.
+  # Keep in sync with VENDOR_RPATH in scripts/vendor/bundle_hygon_libtorch.sh.
   set(_dcu_rpath_dirs
-      "${DCU_CUDA_ROOT}/lib64" "${DTK_ROOT}/lib" "${DTK_ROOT}/hip/lib"
-      "${DTK_ROOT}/lib64" "${DTK_ROOT}/aillvm/lib" "${DTK_ROOT}/llvm/lib"
-      "${DTK_ROOT}/.hyhal/rocm_smi/lib" "/opt/hyhal/lib")
+      "${DCU_CUDA_ROOT}/lib64" "${ROCM_PATH}/lib" "${ROCM_PATH}/hip/lib"
+      "${ROCM_PATH}/lib64" "${ROCM_PATH}/aillvm/lib" "${ROCM_PATH}/llvm/lib"
+      "${ROCM_PATH}/.hyhal/rocm_smi/lib" "/opt/hyhal/lib")
   list(APPEND CMAKE_INSTALL_RPATH ${_dcu_rpath_dirs})
   set(FLAGOS_VENDOR_RPATH_DIRS ${_dcu_rpath_dirs})
 
   # Pre-create torch::cudart so PyTorch's cuda.cmake is skipped entirely
   # (guard: if(TARGET torch::cudart) return()).
-elseif(ACCELERATOR STREQUAL "gcu")
+elseif(_flagos_is_gcu)
   # Enflame TopsRider SDK: tops runtime (libtopsrt) + topsaten operator library.
-  if(NOT TOPS_ROOT)
-    set(TOPS_ROOT "$ENV{TOPS_HOME}")
-  endif()
-  if(NOT TOPS_ROOT)
-    set(TOPS_ROOT "/opt/tops")
-  endif()
+  flagos_resolve_sdk_root(TOPS_ROOT "/opt/tops" TOPS_HOME)
   message(STATUS "Enflame TopsRider SDK path: ${TOPS_ROOT}")
 
   add_library(cuda_runtime_compat INTERFACE IMPORTED)
@@ -302,21 +325,21 @@ elseif(ACCELERATOR STREQUAL "gcu")
 
   # topsaten (the aten-style op library) ships in the distro paths, not under
   # ${TOPS_ROOT}/lib; its headers live in ${TOPS_ROOT}/include/gcu.
-  if(GCU_KERNEL)
+  if(FLAGOS_BUILD_VENDOR)
     find_library(TOPSATEN_LIB topsaten
         PATHS "${TOPS_ROOT}/lib" /usr/lib /usr/lib64)
     if(NOT TOPSATEN_LIB)
       message(FATAL_ERROR
-        "GCU_KERNEL=ON but libtopsaten.so was not found (searched "
+        "FLAGOS_BUILD_VENDOR=ON but libtopsaten.so was not found (searched "
         "${TOPS_ROOT}/lib, /usr/lib, /usr/lib64). Install the TopsRider "
-        "topsaten package, or build with -DGCU_KERNEL=OFF to fall back to CPU "
+        "topsaten package, or build with -DFLAGOS_BUILD_VENDOR=OFF to fall back to CPU "
         "for all compute ops.")
     endif()
     find_path(TOPSATEN_INCLUDE_DIR topsaten/topsaten.h
         PATHS "${TOPS_ROOT}/include/gcu" /usr/include/gcu)
     if(NOT TOPSATEN_INCLUDE_DIR)
       message(FATAL_ERROR
-        "GCU_KERNEL=ON but topsaten/topsaten.h was not found (searched "
+        "FLAGOS_BUILD_VENDOR=ON but topsaten/topsaten.h was not found (searched "
         "${TOPS_ROOT}/include/gcu, /usr/include/gcu).")
     endif()
     set(TOPSATEN_INCLUDE_DIRS "${TOPSATEN_INCLUDE_DIR}" "${TOPS_ROOT}/include")
@@ -330,20 +353,15 @@ elseif(ACCELERATOR STREQUAL "gcu")
   if(NOT TARGET CUDA::nvToolsExt)
     add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
   endif()
-elseif(ACCELERATOR STREQUAL "musa")
+elseif(_flagos_is_musa)
   # Moore Threads MUSA toolkit: musart runtime. There is no libcudart shim here
   # (unlike MetaX/DCU), so nothing pretends to be CUDA -- cuda_runtime_compat
   # points at the native musa* headers and libmusart, and the runtime sources
-  # under csrc/runtime/accelerator/musa/ call musaMalloc/musaStreamCreate/etc.
-  if(NOT MUSA_HOME)
-    set(MUSA_HOME "$ENV{MUSA_HOME}")
-  endif()
-  if(NOT MUSA_HOME)
-    set(MUSA_HOME "/usr/local/musa")
-  endif()
+  # under csrc/runtime/accelerator/mthreads/ call musaMalloc/musaStreamCreate/etc.
+  flagos_resolve_sdk_root(MUSA_HOME "/usr/local/musa" MUSA_HOME)
   if(NOT EXISTS "${MUSA_HOME}/include/musa_runtime.h")
     message(FATAL_ERROR
-        "ACCELERATOR=musa selected, but the MUSA toolkit was not found "
+        "FLAGOS_ACCELERATOR=musa selected, but the MUSA toolkit was not found "
         "(no ${MUSA_HOME}/include/musa_runtime.h). Set MUSA_HOME to a valid "
         "MUSA installation.")
   endif()
@@ -361,48 +379,13 @@ elseif(ACCELERATOR STREQUAL "musa")
   # Embed the MUSA library path in RPATH so LD_LIBRARY_PATH is not needed.
   list(APPEND CMAKE_INSTALL_RPATH "${MUSA_HOME}/lib")
 
-  # Compute ops go through mudnn (libmudnn.so), the vendor's kernel library.
-  # It links against musart only and pulls in no torch symbols, so it ships in
-  # the MUSA toolkit next to musart and needs no separate root: no torch_musa
-  # package, no extracted tree, no version pinning against the active torch.
-  #
-  # (The earlier route called torch_musa's flat at::musa::* API from
-  # libmusa_python.so. That library links against torch and embeds its C++
-  # object layout, which pinned the plugin to one exact torch build --
-  # sizeof(c10::MessageLogger) changed 408 -> 400 between 2.9.1 and 2.10 and
-  # corrupted the vendor .so's stack. mudnn has no such coupling.)
-  if(MUSA_KERNEL)
-    find_library(MUDNN_LIB mudnn PATHS "${MUSA_HOME}/lib" NO_DEFAULT_PATH)
-    if(NOT MUDNN_LIB)
-      message(FATAL_ERROR
-          "MUSA_KERNEL=ON but libmudnn.so was not found under ${MUSA_HOME}/lib. "
-          "Install the mudnn component of the MUSA toolkit, or build with "
-          "-DMUSA_KERNEL=OFF to fall back to CPU for compute ops.")
-    endif()
-    if(NOT EXISTS "${MUSA_HOME}/include/mudnncxx/mudnn.h")
-      message(FATAL_ERROR
-          "MUSA_KERNEL=ON but the mudnn C++ headers were not found "
-          "(no ${MUSA_HOME}/include/mudnncxx/mudnn.h).")
-    endif()
-    message(STATUS "mudnn op library: ${MUDNN_LIB}")
-    find_library(MURAND_LIB murand PATHS "${MUSA_HOME}/lib" NO_DEFAULT_PATH)
-    if(NOT MURAND_LIB)
-      message(FATAL_ERROR
-          "MUSA_KERNEL=ON but libmurand.so was not found under ${MUSA_HOME}/lib. "
-          "Install the murand component of the MUSA toolkit.")
-    endif()
-    if(NOT EXISTS "${MUSA_HOME}/include/murand.h")
-      message(FATAL_ERROR
-          "MUSA_KERNEL=ON but murand.h was not found under ${MUSA_HOME}/include.")
-    endif()
-    message(STATUS "murand RNG library: ${MURAND_LIB}")
-  endif()
+  include("${PROJECT_SOURCE_DIR}/cmake/MusaKernels.cmake")
 
   add_library(torch::cudart INTERFACE IMPORTED)
   if(NOT TARGET CUDA::nvToolsExt)
     add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
   endif()
-elseif(ACCELERATOR STREQUAL "bpu")
+elseif(_flagos_is_bpu)
   # D-Robotics RDK BPU. There is no CUDA-compat layer here at all: device
   # memory comes from the Horizon UCP allocator (libhbucp) and the core/task API
   # from libbpu, both linked by csrc/runtime/accelerator/bpu directly. So there
@@ -422,37 +405,305 @@ elseif(ACCELERATOR STREQUAL "bpu")
   if(NOT TARGET CUDA::nvToolsExt)
     add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
   endif()
-elseif(ACCELERATOR STREQUAL "metax")
-  # MetaX SDK: use cu-bridge headers and runtime_cu library
-  if(NOT METAX_PATH)
-    set(METAX_PATH "$ENV{METAX_PATH}")
+elseif(_flagos_is_kunlunxin)
+  # Kunlunxin XPU SDK. The backend is native, not CUDA-boxing: the runtime
+  # sources under csrc/runtime/accelerator/kunlunxin/ and the native op wrappers
+  # call the SDK's own C API -- libxpurt
+  # (<xpu/runtime.h>) for the runtime and the vendor xdnn library for compute --
+  # so no tensor is ever re-dispatched onto the CUDA dispatch key. XPU_ROOT is
+  # therefore resolved for the xpu/ headers (never copied into the wheel).
+  #
+  # The SDK's CUDA-shaped surface is kept for exactly one caller and one reason:
+  # csrc/runtime/hooks.h's isPinnedPtr() probes cudaPointerGetAttributes as the
+  # DDP fallback for pointers the flagos host allocator did not register, and
+  # that is why cuda_runtime.h and the libcudart shim are still on the include
+  # path and the link line. Neither carries a kernel and neither is reachable
+  # from the routing layer, so neither can re-introduce boxing.
+  flagos_resolve_sdk_root(XPU_ROOT "/usr/local/xpu" XPU_ROOT)
+  flagos_resolve_sdk_root(XCUDART_ROOT "${XPU_ROOT}/so" XCUDART_ROOT)
+  if(NOT EXISTS "${XPU_ROOT}/include/xpu/runtime.h")
+    message(FATAL_ERROR
+      "Kunlunxin XPU SDK not found: ${XPU_ROOT}/include/xpu/runtime.h does not "
+      "exist. Set XPU_ROOT to the Kunlun XPU SDK root.")
   endif()
-  if(NOT METAX_PATH)
-    set(METAX_PATH "$ENV{METAX_HOME}")
+  if(NOT EXISTS "${XPU_ROOT}/include/cuda_runtime.h")
+    message(FATAL_ERROR
+      "Kunlunxin XPU SDK not found: ${XPU_ROOT}/include/cuda_runtime.h does not "
+      "exist (hooks.h's isPinnedPtr probe needs the CUDA-shaped headers). Set "
+      "XPU_ROOT to the Kunlun XPU SDK root.")
   endif()
-  if(NOT METAX_PATH)
-    set(METAX_PATH "$ENV{MACA_PATH}")
+  # The shim's soname tracks the SDK's CUDA-compat version (libcudart.so.11.0 on
+  # XPU SDK 5.0.21) rather than a fixed one, and it sits either directly in
+  # XCUDART_ROOT or one level down in lib/, so match the whole family in both
+  # spots instead of pinning a filename.
+  file(GLOB _kunlun_cudart_libs
+    "${XCUDART_ROOT}/libcudart.so*" "${XCUDART_ROOT}/lib/libcudart.so*")
+  if(NOT _kunlun_cudart_libs)
+    message(FATAL_ERROR
+      "Kunlun CUDA runtime not found: no libcudart.so* under ${XCUDART_ROOT} or "
+      "${XCUDART_ROOT}/lib. Set XCUDART_ROOT to the directory holding the XPU "
+      "CUDA-compat runtime.")
   endif()
-  if(NOT METAX_PATH)
-    set(METAX_PATH "$ENV{MACA_HOME}")
-  endif()
-  if(NOT METAX_PATH)
-    set(METAX_PATH "/opt/maca")
-  endif()
-  message(STATUS "MetaX SDK path: ${METAX_PATH}")
+  list(GET _kunlun_cudart_libs 0 _kunlun_cudart_lib)
+  get_filename_component(_kunlun_cudart_dir "${_kunlun_cudart_lib}" DIRECTORY)
+  message(STATUS "Kunlunxin XPU SDK path: ${XPU_ROOT}")
+  message(STATUS "Kunlun CUDA runtime path: ${_kunlun_cudart_dir}")
 
-  # The maca runtime (mcblas/mcdnn/...) comes from the target's /opt/maca driver
-  # install; it is never bundled. /opt/maca is kept as an explicit fallback in
-  # case the build machine's METAX_PATH is a non-default location.
-  set(FLAGOS_VENDOR_RPATH_DIRS
-      "${METAX_PATH}/lib" "${METAX_PATH}/lib64" "/opt/maca/lib" "/opt/maca/lib64")
+  # -DXPU_LIB_DIR lets a target whose SDK keeps libxpurt elsewhere override the
+  # so/ directory; the P800 ships it at ${XPU_ROOT}/so next to the cudart shim.
+  set(XPU_LIB_DIR "${XPU_ROOT}/so" CACHE PATH "Kunlun XPU runtime library dir")
 
   add_library(cuda_runtime_compat INTERFACE IMPORTED)
   set_target_properties(cuda_runtime_compat PROPERTIES
-    INTERFACE_INCLUDE_DIRECTORIES "${METAX_PATH}/tools/cu-bridge/include;${METAX_PATH}/include;${METAX_PATH}/include/mcr"
+    INTERFACE_INCLUDE_DIRECTORIES "${XPU_ROOT}/include"
   )
-  target_link_directories(cuda_runtime_compat INTERFACE "${METAX_PATH}/lib")
-  target_link_libraries(cuda_runtime_compat INTERFACE runtime_cu)
+  target_link_directories(cuda_runtime_compat INTERFACE
+      "${_kunlun_cudart_dir}" "${XPU_LIB_DIR}")
+  # xpurt is the native runtime the kunlunxin/ sources and the xdnn op library
+  # actually call; cudart is the pinned-pointer probe in hooks.h. libxpurt.so
+  # carries SONAME libxpurt.so.2, so plain `xpurt` resolves against the SDK.
+  target_link_libraries(cuda_runtime_compat INTERFACE cudart xpurt)
+
+  set(CUDA_RUNTIME_LIB cuda_runtime_compat)
+
+  # Embed both runtime paths so LD_LIBRARY_PATH is not needed at runtime.
+  list(APPEND CMAKE_INSTALL_RPATH "${_kunlun_cudart_dir}" "${XPU_LIB_DIR}")
+  set(FLAGOS_VENDOR_RPATH_DIRS "${_kunlun_cudart_dir}" "${XPU_LIB_DIR}")
+
+  # Compute kernels come from xdnn (libxdnn_pytorch.so), the vendor's XPU op
+  # library -- the counterpart of topsaten on GCU and mudnn on MUSA. It does not
+  # ship in the XPU SDK root: it is installed inside the vendor torch package
+  # (torch_xmlir/), which is why XDNN_ROOT is its own knob rather than something
+  # derived from XPU_ROOT. setup.py resolves it (from $XDNN_ROOT, else the vendor
+  # torch package in site-packages) and passes -DXDNN_ROOT; a direct cmake
+  # invocation can set it instead, or point FLAGOS_VENDOR_TORCH_LIB at a
+  # directory holding the .so (the package root and the site-packages lib/
+  # install both land that way).
+  if(FLAGOS_BUILD_VENDOR)
+    if(NOT DEFINED XDNN_ROOT)
+      set(XDNN_ROOT "$ENV{XDNN_ROOT}")
+    endif()
+    if(XDNN_ROOT STREQUAL "" AND DEFINED ENV{FLAGOS_VENDOR_TORCH_LIB})
+      set(_kunlun_xdnn_hint "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
+      if(EXISTS "${_kunlun_xdnn_hint}/libxdnn_pytorch.so")
+        set(XDNN_ROOT "${_kunlun_xdnn_hint}")
+      elseif(EXISTS "${_kunlun_xdnn_hint}/../libxdnn_pytorch.so")
+        get_filename_component(XDNN_ROOT "${_kunlun_xdnn_hint}/.." ABSOLUTE)
+      endif()
+    endif()
+    set(XDNN_ROOT "${XDNN_ROOT}" CACHE PATH "Kunlun xdnn (vendor op library) package root")
+
+    find_library(XDNN_PYTORCH_LIB xdnn_pytorch
+        PATHS "${XDNN_ROOT}" NO_DEFAULT_PATH)
+    find_path(XDNN_PYTORCH_INCLUDE_DIR xdnn_pytorch/xdnn_pytorch.h
+        PATHS "${XDNN_ROOT}/include" NO_DEFAULT_PATH)
+    if(NOT XDNN_PYTORCH_LIB OR NOT XDNN_PYTORCH_INCLUDE_DIR)
+      message(FATAL_ERROR
+        "FLAGOS_BUILD_VENDOR=ON for kunlunxin but the vendor xdnn op library was "
+        "not found: need libxdnn_pytorch.so and include/xdnn_pytorch/xdnn_pytorch.h "
+        "under XDNN_ROOT (currently '${XDNN_ROOT}'). xdnn ships inside the vendor "
+        "torch package, not the XPU SDK, so set XDNN_ROOT to that package root, or "
+        "FLAGOS_VENDOR_TORCH_LIB to a directory holding libxdnn_pytorch.so, or "
+        "choose another accelerator: xdnn_pytorch is the only operator library the "
+        "XPU SDK provides, so a kunlunxin build always has FLAGOS_BUILD_VENDOR=ON.")
+    endif()
+    set(XDNN_PYTORCH_INCLUDE_DIRS "${XDNN_PYTORCH_INCLUDE_DIR}")
+    message(STATUS "xdnn op library: ${XDNN_PYTORCH_LIB}")
+    message(STATUS "xdnn include: ${XDNN_PYTORCH_INCLUDE_DIR}")
+    get_filename_component(_kunlun_xdnn_libdir "${XDNN_PYTORCH_LIB}" DIRECTORY)
+    list(APPEND CMAKE_INSTALL_RPATH "${_kunlun_xdnn_libdir}")
+    list(APPEND FLAGOS_VENDOR_RPATH_DIRS "${_kunlun_xdnn_libdir}")
+
+    # libxdnn_pytorch.so is not self-contained: its DT_NEEDED names the vendor's
+    # own CUDA-compat runtime and its component libraries, which the vendor torch
+    # package keeps in a nested dependency directory rather than next to the op
+    # library. Without that directory on the runtime search path the flagos
+    # module fails to load (unresolved libcudart.so.12 / libxpuml.so.1) no matter
+    # what the kernels do. XCUDART_ROOT does not cover it: the XPU SDK ships only
+    # its own CUDA-11-shaped shim, so this is the one place the CUDA-12-compat
+    # runtime comes from.
+    file(GLOB _kunlun_xdnn_dep_dirs
+        "${_kunlun_xdnn_libdir}/xhpc/*/dependency_so")
+    foreach(_kunlun_dep_dir IN LISTS _kunlun_xdnn_dep_dirs)
+      if(IS_DIRECTORY "${_kunlun_dep_dir}")
+        list(APPEND CMAKE_INSTALL_RPATH "${_kunlun_dep_dir}")
+        list(APPEND FLAGOS_VENDOR_RPATH_DIRS "${_kunlun_dep_dir}")
+      endif()
+    endforeach()
+  endif()
+
+  # Pre-create torch::cudart so PyTorch's cuda.cmake returns early while the
+  # host-only runtime/op sources are compiled (no NVIDIA toolkit probe).
+  add_library(torch::cudart INTERFACE IMPORTED)
+  if(NOT TARGET CUDA::nvToolsExt)
+    add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
+  endif()
+elseif(_flagos_is_iluvatar)
+  # Iluvatar corex SDK. Like the Kunlunxin XPU SDK it is CUDA-shaped and ships
+  # everything already: cuda_runtime.h under <corex>/include and
+  # libcudart.so.10.2 / libcupti.so.10.2 under <corex>/lib64 (corex 4.5.0).
+  # Nothing is copied into the wheel -- the vendor torch links the same files.
+  # Crucially, project_languages stays CXX/C: there is no project(CUDA) and so
+  # no nvcc compiler-id probe. That probe is what fails here, because corex's
+  # /usr/local/corex/bin/nvcc is a 194-byte banner stub and the real device
+  # compiler (clang, triple bi-iluvatar-ilurt) is not a CUDA compiler id.
+  flagos_resolve_sdk_root(COREX_PATH "/usr/local/corex" COREX_PATH COREX_HOME)
+  if(NOT EXISTS "${COREX_PATH}/include/cuda_runtime.h")
+    message(FATAL_ERROR
+      "Iluvatar corex SDK not found: ${COREX_PATH}/include/cuda_runtime.h does "
+      "not exist. Set COREX_PATH to the corex SDK root.")
+  endif()
+  file(GLOB _iluvatar_cudart_libs
+    "${COREX_PATH}/lib64/libcudart.so*" "${COREX_PATH}/lib/libcudart.so*")
+  if(NOT _iluvatar_cudart_libs)
+    message(FATAL_ERROR
+      "Iluvatar CUDA runtime not found: no libcudart.so* under ${COREX_PATH}/lib64 "
+      "or ${COREX_PATH}/lib. Set COREX_PATH to the corex SDK root.")
+  endif()
+  list(GET _iluvatar_cudart_libs 0 _iluvatar_cudart_lib)
+  get_filename_component(_iluvatar_cudart_dir "${_iluvatar_cudart_lib}" DIRECTORY)
+  message(STATUS "Iluvatar corex SDK path: ${COREX_PATH}")
+  message(STATUS "Iluvatar CUDA runtime path: ${_iluvatar_cudart_dir}")
+
+  add_library(cuda_runtime_compat INTERFACE IMPORTED)
+  set_target_properties(cuda_runtime_compat PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${COREX_PATH}/include"
+  )
+  target_link_directories(cuda_runtime_compat INTERFACE "${_iluvatar_cudart_dir}")
+  target_link_libraries(cuda_runtime_compat INTERFACE cudart)
+
+  set(CUDA_RUNTIME_LIB cuda_runtime_compat)
+
+  # Embed the CUDA-compat runtime path so LD_LIBRARY_PATH is not needed at runtime.
+  list(APPEND CMAKE_INSTALL_RPATH "${_iluvatar_cudart_dir}")
+  set(FLAGOS_VENDOR_RPATH_DIRS "${_iluvatar_cudart_dir}")
+
+  # Native, non-boxing vendor kernels. corex's CUDA-named C ABI *is* the vendor
+  # implementation: cudnn.h maps to ixdnn (198 exported ixdnn* symbols in
+  # libcudnn.so.7) and cublas_v2.h to ixblas (272 in libcublas), so
+  # aten/backends/iluvatar/ includes <cudnn.h>/<cublas_v2.h> and calls the C API
+  # directly against the flagos tensor's data_ptr() -- no device retag, no CUDA
+  # dispatch key. Both live in the same corex lib64 the cudart shim does, so the
+  # directory is already on the RPATH; -lcudnn/-lcublas resolve there.
+  if(FLAGOS_BUILD_VENDOR)
+    find_library(FLAGOS_ILUVATAR_CUDNN_LIB cudnn
+        PATHS "${COREX_PATH}/lib64" "${COREX_PATH}/lib" NO_DEFAULT_PATH)
+    find_library(FLAGOS_ILUVATAR_CUBLAS_LIB cublas
+        PATHS "${COREX_PATH}/lib64" "${COREX_PATH}/lib" NO_DEFAULT_PATH)
+    find_path(FLAGOS_ILUVATAR_VENDOR_INCLUDE_DIR cudnn.h
+        PATHS "${COREX_PATH}/include" NO_DEFAULT_PATH)
+    if(NOT FLAGOS_ILUVATAR_CUDNN_LIB OR NOT FLAGOS_ILUVATAR_CUBLAS_LIB
+       OR NOT FLAGOS_ILUVATAR_VENDOR_INCLUDE_DIR)
+      message(FATAL_ERROR
+        "FLAGOS_BUILD_VENDOR=ON for iluvatar but the corex vendor op libraries "
+        "were not found: need libcudnn.so + libcublas.so under "
+        "${COREX_PATH}/lib64 (or lib) and cudnn.h under ${COREX_PATH}/include. "
+        "corex's CUDA-named C ABI (ixdnn/ixblas) is the only operator library "
+        "the SDK provides, so set COREX_PATH to the corex SDK root, or build "
+        "with -DFLAGOS_BUILD_VENDOR=OFF to route every op to FlagGems/CPU.")
+    endif()
+    message(STATUS "Iluvatar vendor cudnn: ${FLAGOS_ILUVATAR_CUDNN_LIB}")
+    message(STATUS "Iluvatar vendor cublas: ${FLAGOS_ILUVATAR_CUBLAS_LIB}")
+    message(STATUS "Iluvatar vendor include: ${FLAGOS_ILUVATAR_VENDOR_INCLUDE_DIR}")
+    get_filename_component(_iluvatar_vendor_libdir
+        "${FLAGOS_ILUVATAR_CUDNN_LIB}" DIRECTORY)
+    list(APPEND CMAKE_INSTALL_RPATH "${_iluvatar_vendor_libdir}")
+    list(APPEND FLAGOS_VENDOR_RPATH_DIRS "${_iluvatar_vendor_libdir}")
+  endif()
+
+  # Pre-create torch::cudart so PyTorch's cuda.cmake returns early while the
+  # host-only runtime sources are compiled (no NVIDIA toolkit probe).
+  add_library(torch::cudart INTERFACE IMPORTED)
+  # The ABI is the *linked* torch's, not the vendor torch's. Iluvatar builds
+  # against the CPU torch wheel, and the two used to disagree: corex's torch is a
+  # real CUDA build reporting torch._C._GLIBCXX_USE_CXX11_ABI == False, so a
+  # hardcoded -D_GLIBCXX_USE_CXX11_ABI=0 made libtorch_fl.so reference the
+  # pre-cxx11 mangling of e.g. c10::ivalue::ConstantString::create(std::string)
+  # -- which the CPU wheel (new ABI) does not define, so the import dies with
+  # "undefined symbol: _ZN3c106ivalue14ConstantString6createENSt7__cxx1112...".
+  # Read the value from the interpreter that will own the build instead, exactly
+  # as setup.py::_torch_abi does, so the CMake and setup.py paths agree. Guarded
+  # because a configure that never builds a torch-linked target still runs here.
+  if(DEFINED FLAGOS_TORCH_CXX11_ABI)
+    set(_iluvatar_cxx11_abi "${FLAGOS_TORCH_CXX11_ABI}")
+  else()
+    execute_process(
+      COMMAND "${PYTHON_EXECUTABLE}" -c
+              "import torch; print('1' if torch._C._GLIBCXX_USE_CXX11_ABI else '0')"
+      OUTPUT_VARIABLE _iluvatar_cxx11_abi
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+      RESULT_VARIABLE _iluvatar_cxx11_ret)
+    if(NOT _iluvatar_cxx11_ret EQUAL 0 OR NOT _iluvatar_cxx11_abi MATCHES "^[01]$")
+      message(FATAL_ERROR
+          "Iluvatar build: cannot read torch._C._GLIBCXX_USE_CXX11_ABI from "
+          "${PYTHON_EXECUTABLE}. Pass -DFLAGOS_TORCH_CXX11_ABI=0/1, or build "
+          "through setup.py, which resolves it from the same interpreter.")
+    endif()
+  endif()
+  if(_iluvatar_cxx11_abi STREQUAL "0")
+    add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=0)
+  endif()
+  # __ILUVATAR__ exists for corex's *torch* headers (c10/cuda/CUDAException.h keys
+  # C10_CUDA_CHECK on it to pick the 6-argument c10_cuda_check_implementation
+  # libc10_cuda.so exports). This build includes no c10/cuda header and links no
+  # libc10_cuda.so, so the define would select an ABI no linked library backs;
+  # it is deliberately not added here.
+  if(NOT TARGET CUDA::nvToolsExt)
+    add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
+  endif()
+elseif(_flagos_is_metax)
+  # MetaX SDK: use cu-bridge headers and runtime_cu library.
+  # MACA_PATH was resolved in the metax branch above (MACA_PATH -> MACA_HOME ->
+  # /opt/maca), and is reported here for the build log.
+  message(STATUS "MetaX SDK path: ${MACA_PATH}")
+
+  # The maca runtime (mcblas/mcdnn/...) comes from the target's /opt/maca driver
+  # install; it is never bundled. /opt/maca is kept as an explicit fallback in
+  # case the build machine's MACA_PATH is a non-default location.
+  set(FLAGOS_VENDOR_RPATH_DIRS
+      "${MACA_PATH}/lib" "${MACA_PATH}/lib64" "/opt/maca/lib" "/opt/maca/lib64")
+
+  # Runtime device/memory/stream functions also use the cu-bridge headers.
+  # Linking their SDK runtime is independent of numerical vendor kernels or
+  # boxing: otherwise a FlagGems-only build leaves wcuda symbols unresolved.
+  # An INTERFACE target may only name directories that exist, so each one is
+  # added when it is there rather than listed and reported missing at
+  # generate time.
+  set(_metax_compat_include "")
+  foreach(_dir "${MACA_PATH}/tools/cu-bridge/include" "${MACA_PATH}/include"
+               "${MACA_PATH}/include/mcr")
+    if(EXISTS "${_dir}")
+      list(APPEND _metax_compat_include "${_dir}")
+    endif()
+  endforeach()
+
+  add_library(cuda_runtime_compat INTERFACE IMPORTED)
+  set_target_properties(cuda_runtime_compat PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_metax_compat_include}"
+  )
+  if(FLAGOS_BUILD_VENDOR AND NOT EXISTS "${MACA_PATH}/tools/cu-bridge/include")
+    # The vendor kernels are the CUDA tree built against cu-bridge, which is
+    # what runtime_cu names; no SDK root means nothing to build them with.
+    message(FATAL_ERROR
+        "FLAGOS_BUILD_VENDOR=ON but the MetaX cu-bridge headers were not "
+        "found (${MACA_PATH}/tools/cu-bridge/include). Install the MACA "
+        "toolkit and set MACA_PATH, or build with -DFLAGOS_BUILD_VENDOR=OFF.")
+  endif()
+  if(EXISTS "${MACA_PATH}/tools/cu-bridge/include")
+    target_link_directories(cuda_runtime_compat INTERFACE "${MACA_PATH}/lib")
+    target_link_libraries(cuda_runtime_compat INTERFACE runtime_cu)
+  elseif(CUDAToolkit_ROOT)
+    # FlagGems-only: the runtime sources include cuda_runtime.h, which cu-bridge
+    # provides (a CUDA-compatible runtime API on top of MACA), and the MACA
+    # driver supplies the symbols at run time. A CUDA toolkit is used only when
+    # the build was given one; requiring it would fail every MetaX image that
+    # has MACA and no CUDA.
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(cuda_runtime_compat INTERFACE CUDA::cudart)
+  else()
+    message(STATUS "MetaX without MACA: no CUDA toolkit either, no runtime lib added")
+  endif()
 
   set(CUDA_RUNTIME_LIB cuda_runtime_compat)
 
@@ -460,6 +711,104 @@ elseif(ACCELERATOR STREQUAL "metax")
   # cuda.cmake guard: if(TARGET torch::cudart) return() endif()
   add_library(torch::cudart INTERFACE IMPORTED)
 
+  if(NOT TARGET CUDA::nvToolsExt)
+    add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
+  endif()
+elseif(_flagos_is_cambricon)
+  # Cambricon MLU (BANG) toolkit: libcnrt is the runtime and libcnnl the op
+  # library. There is no CUDA-compat layer -- cnrt is its own API, and unlike
+  # MUSA the runtime sources under csrc/runtime/accelerator/cambricon/ call
+  # cnrtMalloc/cnrtQueueCreate directly -- so nothing pretends to be CUDA.
+  #
+  # The wheel runs on the stock torch+cpu. torch_mlu is deliberately NOT a
+  # dependency: it hard-links its own libtorch and is ABI-bound to one vendor
+  # torch minor. The torch.mlu surface FlagGems and FlagTree's mlu driver read
+  # is synthesized at import time instead (torch_fl/accelerator/cambricon/
+  # _cambricon_compat.py), backed by the runtime built here.
+  flagos_resolve_sdk_root(NEUWARE_HOME "/usr/local/neuware" NEUWARE_HOME)
+  if(NOT EXISTS "${NEUWARE_HOME}/include/cnrt.h")
+    message(FATAL_ERROR
+        "FLAGOS_ACCELERATOR=cambricon selected, but the Neuware toolkit was not "
+        "found (no ${NEUWARE_HOME}/include/cnrt.h). Set NEUWARE_HOME to a valid "
+        "Neuware installation.")
+  endif()
+
+  # The SDK keeps its libraries in lib64/ on newer releases and lib/ on some
+  # older layouts, so resolve whichever exists rather than pin one.
+  if(EXISTS "${NEUWARE_HOME}/lib64/libcnrt.so")
+    set(NEUWARE_LIB_DIR "${NEUWARE_HOME}/lib64")
+  elseif(EXISTS "${NEUWARE_HOME}/lib/libcnrt.so")
+    set(NEUWARE_LIB_DIR "${NEUWARE_HOME}/lib")
+  else()
+    message(FATAL_ERROR
+        "Neuware found at ${NEUWARE_HOME} but no libcnrt.so under lib64/ or lib/. "
+        "Install the full Neuware package, not only its headers.")
+  endif()
+  message(STATUS "Cambricon Neuware path: ${NEUWARE_HOME} (libs ${NEUWARE_LIB_DIR})")
+  set(NEUWARE_HOME "${NEUWARE_HOME}" CACHE PATH "Cambricon Neuware installation root")
+
+  add_library(cuda_runtime_compat INTERFACE IMPORTED)
+  set_target_properties(cuda_runtime_compat PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${NEUWARE_HOME}/include"
+  )
+  target_link_directories(cuda_runtime_compat INTERFACE "${NEUWARE_LIB_DIR}")
+  # cnrt is the whole runtime surface this build needs; every compute op comes
+  # from the vendor kernels compiled against CNNL below.
+  target_link_libraries(cuda_runtime_compat INTERFACE cnrt)
+
+  set(CUDA_RUNTIME_LIB cuda_runtime_compat)
+  # Embed the toolkit path so LD_LIBRARY_PATH is not needed at runtime.
+  list(APPEND CMAKE_INSTALL_RPATH "${NEUWARE_LIB_DIR}")
+  set(FLAGOS_VENDOR_RPATH_DIRS "${NEUWARE_LIB_DIR}")
+
+  # The vendor operator library, when FLAGOS_BUILD_VENDOR=ON. Found here rather
+  # than by the per-op CMakeLists so the accelerator arm owns its own SDK.
+  if(FLAGOS_BUILD_VENDOR)
+    find_library(CNNL_LIB cnnl PATHS "${NEUWARE_LIB_DIR}" NO_DEFAULT_PATH)
+    if(NOT CNNL_LIB)
+      message(FATAL_ERROR
+          "FLAGOS_BUILD_VENDOR=ON but libcnnl.so was not found under "
+          "${NEUWARE_LIB_DIR}. Install the CNNL component of the Neuware "
+          "toolkit, or build with -DFLAGOS_BUILD_VENDOR=OFF to fall back to CPU "
+          "for compute ops.")
+    endif()
+    message(STATUS "cnnl op library: ${CNNL_LIB}")
+    # The fused transformer ops (flash attention) live in libcnnl_extra, which
+    # ships in the same directory but is a separate library. Optional: a
+    # toolkit without it still builds, and the attention kernel is left out.
+    find_library(CNNL_EXTRA_LIB cnnl_extra PATHS "${NEUWARE_LIB_DIR}" NO_DEFAULT_PATH)
+    if(CNNL_EXTRA_LIB)
+      message(STATUS "cnnl extra op library: ${CNNL_EXTRA_LIB}")
+    else()
+      message(STATUS "cnnl extra op library: not found (fused attention disabled)")
+    endif()
+    set(CNNL_INCLUDE_DIRS "${NEUWARE_HOME}/include")
+  endif()
+
+  # Pre-create torch::cudart so PyTorch's cuda.cmake returns early
+  # (guard: if(TARGET torch::cudart) return()) rather than probing for an NVIDIA
+  # toolkit this host does not have.
+  add_library(torch::cudart INTERFACE IMPORTED)
+  if(NOT TARGET CUDA::nvToolsExt)
+    add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
+  endif()
+elseif(_flagos_is_mps)
+  # Apple Silicon (M-series) via Metal. There is no vendor SDK to locate and no
+  # CUDA-compat layer: the runtime talks to Metal/Foundation, which the macOS
+  # SDK provides, and there is no library under the wheel to link against. So
+  # there is no CUDA_RUNTIME_LIB to hand the other targets.
+  if(NOT APPLE)
+    message(FATAL_ERROR
+        "FLAGOS_ACCELERATOR=mps selects the Metal backend, which builds only on "
+        "an Apple host with the macOS SDK.")
+  endif()
+
+  set(CUDA_RUNTIME_LIB "")
+
+  # Pre-create torch::cudart so PyTorch's cuda.cmake returns early
+  # (guard: if(TARGET torch::cudart) return()) rather than probing for an NVIDIA
+  # toolkit that is not there.
+  add_library(torch::cudart INTERFACE IMPORTED)
   if(NOT TARGET CUDA::nvToolsExt)
     add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
   endif()
@@ -481,7 +830,7 @@ endif()
 
 find_package(Torch REQUIRED)
 
-if(ACCELERATOR STREQUAL "dcu")
+if(_flagos_is_dcu)
   # DTK exports MIOpen with a build-machine absolute path baked into its link
   # interface: /usr/lib/x86_64-linux-gnu/librt.so. glibc >= 2.34 folded librt
   # into libc, so current distros ship only librt.a + librt.so.1 -- that .so
@@ -512,7 +861,7 @@ if(ACCELERATOR STREQUAL "dcu")
   endforeach()
 endif()
 
-if(FLAGGEMS_KERNEL)
+if(FLAGOS_BUILD_FLAGGEMS_CPP)
   # Allow override via cmake var or env var
   # setup.py passes -DFlagGems_DIR=..., CMakeLists uses FLAGGEMS_DIR internally
   if(FlagGems_DIR AND NOT FLAGGEMS_DIR)
@@ -587,11 +936,15 @@ if(FLAGGEMS_KERNEL)
   endif()
   message(STATUS "FlagGems liboperators RPATH: ${_flaggems_libdir}")
   list(APPEND CMAKE_INSTALL_RPATH "${_flaggems_libdir}")
-elseif(ACCELERATOR STREQUAL "metax")
-  if(FLAGOS_METAX_BOXING)
-    message(STATUS "MetaX build: native runtime + CUDA boxing kernels (host g++, no mxcc/FlagGems)")
-  else()
-    message(STATUS "MetaX build: native runtime + mxcc kernels (no FlagGems)")
+elseif(_flagos_is_metax)
+  if(FLAGOS_BUILD_VENDOR)
+    # The vendor kernels are the CUDA tree built against cu-bridge; MACA's
+    # compat layer is what they call, so its include and lib dirs are needed
+    # on the compile and link lines. Without FLAGOS_BUILD_VENDOR nothing here
+    # refers to MACA and none of these is added.
+    include_directories("${MACA_PATH}/tools/cu-bridge/include"
+                        "${MACA_PATH}/include" "${MACA_PATH}/include/mcr")
+    link_directories("${MACA_PATH}/lib")
   endif()
 endif()
 
@@ -616,4 +969,4 @@ include(${PROJECT_SOURCE_DIR}/cmake/FlagosRpath.cmake)
 
 add_subdirectory(${PROJECT_SOURCE_DIR}/csrc/runtime/accelerator)
 add_subdirectory(${PROJECT_SOURCE_DIR}/csrc)
-add_subdirectory(${PROJECT_SOURCE_DIR}/torch_fl/csrc)
+add_subdirectory(${PROJECT_SOURCE_DIR}/csrc/bindings)

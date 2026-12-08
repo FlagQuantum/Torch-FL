@@ -7,7 +7,7 @@ This document provides specific instructions for using Claude Code (CLI, desktop
 ### Before Any Work
 ```bash
 # Read these in order:
-1. cat CLAUDE.md                    # Project conventions
+1. cat AGENTS.md                   # Project conventions
 2. cat .github/AI_AGENT_GUIDE.md   # AI-specific guidelines
 3. cat CONTRIBUTING.md              # Development workflow
 ```
@@ -19,7 +19,7 @@ This document provides specific instructions for using Claude Code (CLI, desktop
 # (Claude will read code, understand patterns, make changes)
 
 # 2. Before submitting, run validation
-python scripts/validate_ai_pr.py --pr-body pr.md
+python scripts/tools/validate_ai_pr.py --pr-body pr.md
 
 # 3. Create PR using AI template
 gh pr create \
@@ -102,7 +102,7 @@ Can you profile and optimize?
 ```
 
 **Claude will:**
-1. Set up profiling (torch.profiler, FLAGOS_LOG_DISPATCH)
+1. Set up profiling (torch.profiler, FLAGOS_LOG=dispatch)
 2. Identify bottleneck operators
 3. Check backend routing (are FlagGems kernels being used?)
 4. Propose optimizations with benchmarks
@@ -204,8 +204,8 @@ If using Claude Code IDE extension:
 ```json
 // .vscode/settings.json or similar
 {
-  "claude.prePrompt": "Remember: all GitHub text must be English per CLAUDE.md",
-  "claude.postCodeReview": "Run: python scripts/validate_ai_pr.py"
+  "claude.prePrompt": "Remember: all GitHub text must be English per AGENTS.md",
+  "claude.postCodeReview": "Run: python scripts/tools/validate_ai_pr.py"
 }
 ```
 
@@ -214,11 +214,11 @@ If using Claude Code CLI:
 
 ```bash
 # Add to your shell rc file
-alias claude-pr='python scripts/validate_ai_pr.py && gh pr create'
+alias claude-pr='python scripts/tools/validate_ai_pr.py && gh pr create'
 
 # Use the validation script before every PR
 claude code "fix the bug in file.cc"
-python scripts/validate_ai_pr.py --pr-body pr.md
+python scripts/tools/validate_ai_pr.py --pr-body pr.md
 ```
 
 ## Common Pitfalls
@@ -258,7 +258,7 @@ Claude: [Creates PR with Chinese commit messages]
 **Solution:** Remind at start of session:
 ```
 User: "Before we start: remember that all GitHub text (PRs, commits,
-issues, code comments) must be in English per CLAUDE.md. This is
+issues, code comments) must be in English per AGENTS.md. This is
 non-negotiable."
 ```
 
@@ -300,15 +300,14 @@ Create one commit per platform for easy review.
 Claude Code has session memory. Use it:
 
 ```
-User: "Remember: in this repo, CUDA boxing kernels are in
-csrc/aten/generated/cuda_kernels.cc and are auto-generated.
-Never edit that file directly - edit the template instead."
+User: "Remember: change the ATen wrapper generators when updating generated
+sources under csrc/aten/generated."
 
 Claude: [Saves to memory]
 
 # Later in session:
-User: "Fix the CUDA relu kernel"
-Claude: [Remembers to edit template, not generated file]
+User: "Update the generated FlagGems kernel wrapper"
+Claude: [Changes the generator and refreshes its output]
 ```
 
 ## Debugging Claude Code Issues
@@ -343,7 +342,7 @@ If Claude is not following guidelines:
 
 Before asking Claude to create a PR, verify:
 
-- [ ] Claude has read CLAUDE.md, AI_AGENT_GUIDE.md, CONTRIBUTING.md
+- [ ] Claude has read AGENTS.md, AI_AGENT_GUIDE.md, CONTRIBUTING.md
 - [ ] Claude investigated the issue (not just pattern-matched)
 - [ ] Changes follow existing code patterns
 - [ ] Tests were run and output was shown
@@ -359,11 +358,11 @@ If you're unsure whether Claude is doing things correctly:
 1. Check `.github/AI_AGENT_GUIDE.md` for the official guidelines
 2. Look at merged PRs for examples
 3. Ask Claude to show its reasoning before making changes
-4. Use `python scripts/validate_ai_pr.py` to catch issues early
+4. Use `python scripts/tools/validate_ai_pr.py` to catch issues early
 
 ## Related Documentation
 
-- **CLAUDE.md** - Project conventions (MUST READ)
+- **AGENTS.md** - Project conventions (MUST READ)
 - **AI_AGENT_GUIDE.md** - Detailed AI guidelines
 - **CONTRIBUTING.md** - Development workflow
 - **README.md** - Build and usage instructions

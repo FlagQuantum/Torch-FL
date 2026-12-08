@@ -21,7 +21,12 @@
 
 #if defined(FLAGOS_HAVE_MSPTI)
 
+#if defined(FLAGOS_NATIVE_HOSTS)
+#include "runtime/accelerator/ascend/acl_stream.h"
+#endif
+
 #include <mspti.h>
+#include <flagos_env.h>
 
 #include <dlfcn.h>
 #include <unistd.h>
@@ -53,7 +58,9 @@ constexpr size_t kBufferSize = 8 * 1024 * 1024;
 constexpr uint64_t kMaxPlausibleDurationNs = 3600ull * 1000 * 1000 * 1000;
 
 bool debug_enabled() {
-  static const bool enabled = std::getenv("FLAGOS_MSPTI_DEBUG") != nullptr;
+  // Was "the variable exists", which made the debug switch's =0 turn the
+  // logging ON. The shared truth table reads 1/true/on/yes as on.
+  static const bool enabled = flagos_env::EnvFlag("FLAGOS_TRACE");
   return enabled;
 }
 
@@ -214,6 +221,10 @@ class CannDeviceTracer final : public DeviceTracer {
       return;
     }
 
+#if defined(FLAGOS_NATIVE_HOSTS)
+    // Finish submissions made before the capture starts recording activities.
+    at::native::flagos::ascend::FlushAscendEager();
+#endif
     std::lock_guard<std::mutex> lock(mutex_);
     if (active_) {
       return;
@@ -388,7 +399,13 @@ class CannDeviceTracer final : public DeviceTracer {
   void popCorrelation() override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (active_) {
-      api_.pop_external(MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, nullptr);
+      // MSPTI documents `lastId` as optional ("can be NULL") but rejects a null
+      // pointer with MSPTI_ERROR_INVALID_PARAMETER without unwinding the stack,
+      // so a null here leaves every later launch stamped with the most recently
+      // pushed id -- the op that starts after it rather than the op that issued
+      // it. Pass a real address, as the CUPTI and MUPTI tracers do.
+      uint64_t last = 0;
+      api_.pop_external(MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, &last);
     }
   }
 
@@ -603,6 +620,10 @@ void buffer_completed(uint8_t* buffer, size_t size, size_t valid_size) {
 }
 
 }  // namespace
+
+bool IsCannDeviceTracing() noexcept {
+  return g_active_tracer.load(std::memory_order_acquire) != nullptr;
+}
 
 std::unique_ptr<DeviceTracer> MakeDeviceTracer() {
   return std::make_unique<CannDeviceTracer>();

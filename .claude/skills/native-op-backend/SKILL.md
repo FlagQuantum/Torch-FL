@@ -124,7 +124,7 @@ than exceptions.
 
 ## Step 3 — the generator
 
-Create `scripts/codegen_<vendor>.py` modelled on `scripts/codegen_ascend.py`,
+Create `scripts/codegen/codegen_<vendor>.py` modelled on `scripts/codegen/codegen_ascend.py`,
 which has four parts:
 
 - **`OPS`** — `schema op name → (category, vendor-name override)`. **The only
@@ -133,7 +133,7 @@ which has four parts:
   registration in the same backend slot **crashes at import**, so an op is either
   generated or hand-written, never both.
 - **`CATEGORIES`** — `category → kernel body template`.
-- **Name reuse** — import `schema_to_cpp_name` from `scripts/codegen_ops.py`.
+- **Name reuse** — import `schema_to_cpp_name` from `scripts/codegen/codegen_ops.py`.
   If `XxxFn`/`xxx_dispatcher` names diverge from `csrc/aten/generated/ops.h`, the
   link fails.
 
@@ -154,7 +154,7 @@ exists. Declaring your own typedefs produces either a duplicate-symbol link
 failure or, worse, a second dispatcher nothing routes to — so the kernel compiles,
 registers, and never runs.
 
-Reuse `schema_to_cpp_name` from `scripts/codegen_ops.py` rather than
+Reuse `schema_to_cpp_name` from `scripts/codegen/codegen_ops.py` rather than
 reimplementing the name mangling.
 
 ## Step 4 — backend slot and routing
@@ -168,8 +168,10 @@ Three edits outside the generator:
    kernel with no conf line never executes. The generator should rewrite a
    `# --- generated ---` block at the end of this file idempotently.
 3. **CMake** — generated sources under `csrc/aten/backends/<vendor>/` must be
-   excluded from other platforms' builds. Follow the Ascend pattern in
-   `csrc/CMakeLists.txt`: `if(NOT <VENDOR>_KERNEL) EXCLUDE ".*/aten/backends/<vendor>/.*"`.
+   excluded from other platforms' builds. They are covered by the generic
+   `FLAGOS_BUILD_VENDOR` gate in `csrc/CMakeLists.txt` (which keeps only the
+   `FLAGOS_ACCELERATOR` vendor's directory): add `<vendor>` to its directory list,
+   no per-vendor switch needed.
 
 Registration and routing are **two separate mechanisms**. A kernel that is
 registered but unrouted is the most common "my kernel does nothing" cause; check
@@ -181,7 +183,7 @@ Per-operator CPU comparison is the only trustworthy check — a native kernel th
 returns plausible-looking wrong numbers is the characteristic failure of this path.
 
 ```bash
-ACCELERATOR=<vendor> <VENDOR>_KERNEL=1 CUDA_KERNEL=0 FLAGGEMS_KERNEL=0 \
+FLAGOS_ACCELERATOR=<vendor> FLAGOS_BUILD_VENDOR=1 FLAGOS_BUILD_FLAGGEMS_CPP=0 \
   pip install -e . --no-build-isolation
 
 FLAGOS_BACKEND_CONFIG=torch_fl/configs/backends_<vendor>.conf \
@@ -189,7 +191,7 @@ FLAGOS_BACKEND_CONFIG=torch_fl/configs/backends_<vendor>.conf \
 ```
 
 Pass **all** the build env vars explicitly. `setup.py` defaults to
-`ACCELERATOR=cuda`, and omitting them fails at the cmake configure stage with an
+`FLAGOS_ACCELERATOR=cuda`, and omitting them fails at the cmake configure stage with an
 error that does not obviously point back at the missing variable.
 
 Tolerances measured on Ascend, useful as a sanity reference: unary ≤4.4e-5,
@@ -221,7 +223,7 @@ kernels — attributing a failure across them costs more than the incremental ru
 - Every generated op has a conf line routing to it
 - Every claimed op has a passing CPU-comparison test at the tolerances above
 - `docs/vendors/<vendor>/` records the five Step-1 answers and the category table
-- `docs/reference/operator-support.md` updated from measured results per CLAUDE.md
+- `docs/reference/operator-support.md` updated from measured results per AGENTS.md
 
 ## Related
 

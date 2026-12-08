@@ -18,6 +18,7 @@
 
 #include "device_tracer.h"
 #include "cupti_shim.h"
+#include <flagos_env.h>
 
 #include <cxxabi.h>
 #include <dlfcn.h>
@@ -30,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -49,11 +51,11 @@
 #include <cuda_occupancy.h>
 #endif
 
-// Diagnostic logging is gated behind FLAGOS_CUPTI_SHIM_DEBUG=1 so that normal
+// Diagnostic logging is gated behind FLAGOS_TRACE=1 so that normal
 // profiling runs stay quiet (these callbacks fire once per buffer/session).
 namespace {
 inline bool flagos_cupti_debug() {
-  static const bool on = (std::getenv("FLAGOS_CUPTI_SHIM_DEBUG") != nullptr);
+  static const bool on = flagos_env::EnvFlag("FLAGOS_TRACE");
   return on;
 }
 }  // namespace
@@ -240,7 +242,7 @@ void reportLayoutMismatch(const char* what) {
            " CUpti_ActivityMemcpy6 layouts by hand, so a CUPTI whose record\n"
         << "[flagos]   layout differs cannot be decoded. GPU kernel events will"
            " be missing from the trace; CPU-side profiling is unaffected.\n"
-        << "[flagos]   Set FLAGOS_CUPTI_LIBRARY to a matching libcupti, or"
+        << "[flagos]   Set FLAGOS_TRACER_LIBRARY to a matching libcupti, or"
            " report this CUPTI version so its layout can be added.\n";
   });
   g_layout_reject_count.fetch_add(1, std::memory_order_relaxed);
@@ -637,6 +639,11 @@ std::mutex g_tracer_mutex;
 // Buffer pool for CUPTI activity records
 constexpr size_t kBufferSize = 8 * 1024 * 1024;  // 8MB per buffer
 constexpr size_t kBufferAlignment = 8;
+
+// Whether the device-side activity kinds were successfully armed at module
+// load. Set once by CuptiTracerInit and read by CuptiDeviceTracer::start().
+// False when the vendor runtime refused to arm (see armDeviceActivities).
+bool g_cupti_armed = false;
 }  // namespace
 
 /**
@@ -647,12 +654,24 @@ constexpr size_t kBufferAlignment = 8;
  */
 class CuptiDeviceTracer : public DeviceTracer {
  public:
-  bool available() const override { return CuptiShim::get().ok; }
+  bool available() const override {
+    // Armed at module load AND a CUPTI library was found. A vendor runtime that
+    // refused the arm (see armDeviceActivities) leaves this false, so callers
+    // correctly report the tracer as unavailable rather than starting a session
+    // that can never capture anything.
+    return CuptiShim::get().ok && g_cupti_armed;
+  }
 
   void start() override {
     auto& shim = CuptiShim::get();
     if (!shim.ok) {
       FLAGOS_CUPTI_LOG("[flagos] CUPTI not available in start()\n");
+      return;
+    }
+    if (!g_cupti_armed) {
+      // The load-time arm was refused by the vendor runtime; re-issuing the
+      // same calls here would raise the same exception.
+      FLAGOS_CUPTI_LOG("[flagos] CUPTI not armed, start() is a no-op\n");
       return;
     }
 
@@ -694,6 +713,11 @@ class CuptiDeviceTracer : public DeviceTracer {
     CUptiResult res2 = shim.ActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY);
     CUptiResult res_ms = shim.ActivityEnable(CUPTI_ACTIVITY_KIND_MEMSET);
     CUptiResult res_rt = shim.ActivityEnable(CUPTI_ACTIVITY_KIND_RUNTIME);
+#if defined(FLAGOS_ACCEL_CUDA)
+    // cuBLAS can launch through the driver directly. Without DRIVER records,
+    // its kernel correlation IDs have no CPU launch to attach to.
+    shim.ActivityEnable(CUPTI_ACTIVITY_KIND_DRIVER);
+#endif
     CUptiResult res_ec =
         shim.ActivityEnable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
     FLAGOS_CUPTI_LOG("[flagos] Activity setup results: CALLBACKS=" << res_cb
@@ -730,6 +754,9 @@ class CuptiDeviceTracer : public DeviceTracer {
     shim.ActivityDisable(CUPTI_ACTIVITY_KIND_MEMCPY);
     shim.ActivityDisable(CUPTI_ACTIVITY_KIND_MEMSET);
     shim.ActivityDisable(CUPTI_ACTIVITY_KIND_RUNTIME);
+#if defined(FLAGOS_ACCEL_CUDA)
+    shim.ActivityDisable(CUPTI_ACTIVITY_KIND_DRIVER);
+#endif
     shim.ActivityDisable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
 
     std::lock_guard<std::mutex> lock(g_tracer_mutex);
@@ -746,13 +773,22 @@ class CuptiDeviceTracer : public DeviceTracer {
   // stop()'s blocking flush, so by then every record has been seen.
   std::vector<DeviceEvent> drain() override {
     std::lock_guard<std::mutex> lock(g_tracer_mutex);
-#if defined(FLAGOS_METAX_MCPTI)
+#if defined(FLAGOS_METAX_MCPTI) || defined(FLAGOS_ACCEL_CUDA)
     auto& shim = CuptiShim::get();
 #endif
     for (auto& ev : events_) {
       ev.start_ns = toRealtime(ev.start_ns);
       ev.end_ns = toRealtime(ev.end_ns);
       ev.external_correlation_id = lookupExternalCorrelation(ev.correlation_id);
+#if defined(FLAGOS_ACCEL_CUDA)
+      if (ev.kind == EventKind::Runtime && ev.metadata.count("driver_api") &&
+          shim.GetCallbackName) {
+        const char* name = nullptr;
+        const auto cbid = static_cast<uint32_t>(std::stoul(ev.metadata.at("cbid")));
+        if (shim.GetCallbackName(1, cbid, &name) == CUPTI_SUCCESS && name && *name)
+          ev.name = name;
+      }
+#endif
 #if defined(FLAGOS_METAX_MCPTI)
       // mcptiActivityGetApiName is not reentrant from bufferCompleted, so resolve
       // runtime names only after stop() has flushed and disabled all activities.
@@ -816,11 +852,25 @@ class CuptiDeviceTracer : public DeviceTracer {
     CUpti_Activity* record = nullptr;
     CUpti_Activity* prev_record = nullptr;
     size_t record_count = 0;
-    constexpr size_t kMaxRecordsPerBuffer = 100000;
+    // How many records a buffer holds is a property of the buffer, not a
+    // constant. A CUPTI record is at least one 32-bit word wide and every record
+    // lies inside the buffer, so no well-formed buffer can yield more than
+    // validSize / sizeof(uint32_t) records. That makes this bound a pure
+    // anti-infinite-loop backstop: the loop already ends when the iterator
+    // reports a non-SUCCESS status or stops advancing.
+    //
+    // It used to be a flat 100000, which is not a loop guard but a truncation.
+    // The cost of a record is vendor-specific, not ours: PPU emits an
+    // external-correlation and a driver record per runtime call, so a 3.4 MB
+    // buffer legitimately holds ~108k records. A trace of a 512x512 matmul
+    // tripped the flat cap, processBuffer returned before the tail of the
+    // buffer, and the trace carried no kernel, memcpy or memset activity at all
+    // -- the device records were present in the buffer the whole time.
+    const size_t max_records = validSize / sizeof(uint32_t);
 #if defined(FLAGOS_METAX_MCPTI)
     size_t scan_offset = 0;
 #endif
-    while (record_count < kMaxRecordsPerBuffer) {
+    while (record_count < max_records) {
       CUptiResult status = CUPTI_SUCCESS;
 #if defined(FLAGOS_METAX_MCPTI)
       record = nullptr;
@@ -1057,7 +1107,11 @@ class CuptiDeviceTracer : public DeviceTracer {
         }
         events_.push_back(std::move(ev));
 
-      } else if (record->kind == CUPTI_ACTIVITY_KIND_RUNTIME) {
+      } else if (record->kind == CUPTI_ACTIVITY_KIND_RUNTIME
+#if defined(FLAGOS_ACCEL_CUDA)
+                 || record->kind == CUPTI_ACTIVITY_KIND_DRIVER
+#endif
+      ) {
         // Runtime API calls (cudaLaunchKernel etc.) -- the correlation pivot that
         // lets kineto link a CPU op to the device kernel it launched.
         auto* rt = reinterpret_cast<CUpti_ActivityAPI_Compat*>(record);
@@ -1089,7 +1143,12 @@ class CuptiDeviceTracer : public DeviceTracer {
 #if defined(FLAGOS_METAX_MCPTI)
         ev.name = mcptiRuntimeCbidToName(rt->cbid);
 #else
-        ev.name = cuptiRuntimeCbidToName(rt->cbid);
+        if (record->kind == CUPTI_ACTIVITY_KIND_DRIVER) {
+          ev.name = "cudaDriver";
+          ev.metadata["driver_api"] = "true";
+        } else {
+          ev.name = cuptiRuntimeCbidToName(rt->cbid);
+        }
 #endif
         // torch-cuda's cuda_runtime args are exactly {External id, cbid,
         // correlation}; kineto supplies External id itself. The raw numeric cbid
@@ -1121,10 +1180,11 @@ class CuptiDeviceTracer : public DeviceTracer {
         external_correlation_[ext->correlationId] = ext->externalId;
       }
     }
-    if (record_count >= kMaxRecordsPerBuffer) {
-      std::cerr << "[flagos] processBuffer exceeded max record count ("
-                << kMaxRecordsPerBuffer << ") for buffer size " << validSize
-                << " bytes; possible ActivityGetNextRecord infinite loop\n";
+    if (record_count >= max_records) {
+      std::cerr << "[flagos] processBuffer hit the per-buffer record bound ("
+                << max_records << ") for buffer size " << validSize
+                << " bytes; the buffer was not drained, so device activity "
+                   "after the last parsed record is missing from this trace\n";
     }
   }
 
@@ -1256,6 +1316,52 @@ void bufferCompleted(
   free(buffer);
 }
 
+// Arm the device-side activity kinds, tolerating a vendor CUPTI compatibility
+// layer that refuses by THROWING rather than returning an error code.
+//
+// Real CUPTI reports every refusal as a CUptiResult and never throws, so on the
+// platforms this tracer is built for (cuda/metax/ppu) the try/catch below is a
+// no-op and is kept as a defensive guard. It matters because an exception
+// escaping the static initializer that arms the tracer at module load calls
+// std::terminate, killing `import torch_fl` before any op runs: a vendor CUPTI
+// shim that refuses by throwing (some do) would otherwise take the process down.
+// Catching here degrades a misconfigured vendor profiler to "tracer not armed"
+// instead of terminating, and leaves the CUPTI arm usable when the vendor
+// runtime IS configured.
+bool armDeviceActivities(CuptiShim& shim) {
+  try {
+    shim.ActivityRegisterCallbacks(bufferRequested, bufferCompleted);
+    shim.ActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+    shim.ActivityEnable(CUPTI_ACTIVITY_KIND_KERNEL);
+    shim.ActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY);
+    shim.ActivityEnable(CUPTI_ACTIVITY_KIND_MEMSET);
+    return true;
+  } catch (const std::exception& e) {
+    FLAGOS_CUPTI_LOG("[flagos] vendor CUPTI refused to arm: "
+                     << e.what() << " -- tracer left unarmed\n");
+    return false;
+  } catch (...) {
+    FLAGOS_CUPTI_LOG(
+        "[flagos] vendor CUPTI refused to arm -- tracer left unarmed\n");
+    return false;
+  }
+}
+
+void pauseIdleDeviceActivities(CuptiShim& shim) {
+  if (!shim.ActivityDisable) return;
+  try {
+    shim.ActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+    shim.ActivityDisable(CUPTI_ACTIVITY_KIND_KERNEL);
+    shim.ActivityDisable(CUPTI_ACTIVITY_KIND_MEMCPY);
+    shim.ActivityDisable(CUPTI_ACTIVITY_KIND_MEMSET);
+  } catch (const std::exception& e) {
+    FLAGOS_CUPTI_LOG("[flagos] vendor CUPTI refused idle pause: "
+                     << e.what() << "\n");
+  } catch (...) {
+    FLAGOS_CUPTI_LOG("[flagos] vendor CUPTI refused idle pause\n");
+  }
+}
+
 // Static initialization: arm CUPTI at module load.
 struct CuptiTracerInit {
   CuptiTracerInit() {
@@ -1271,8 +1377,11 @@ struct CuptiTracerInit {
     // RegisterCallbacks *and* ActivityEnable together at module-load time,
     // matching a manual ctypes probe that reliably captured kernels. Enabling
     // only in start() (long after libtorch_cuda has initialized its own CUPTI
-    // state) captured nothing. We enable here and keep the enables in start()
-    // as a harmless re-assertion.
+    // state) captured nothing. Establish that registration here, then return
+    // to the same idle state as stop(). start() enables the activity kinds for
+    // each real session. Keeping device activity collection enabled between
+    // sessions adds launch overhead even though bufferCompleted discards the
+    // records when no tracer is active.
     //
     // Device-side kinds only (KERNEL/MEMCPY/MEMSET). RUNTIME and
     // EXTERNAL_CORRELATION are armed in start() instead, because they are NOT
@@ -1284,18 +1393,8 @@ struct CuptiTracerInit {
     // first CUDA context -- which this still satisfies -- not that every
     // activity kind be armed at import.
     FLAGOS_CUPTI_LOG("[flagos] Registering CUPTI activity callbacks...\n");
-    CUptiResult res =
-        shim.ActivityRegisterCallbacks(bufferRequested, bufferCompleted);
-    FLAGOS_CUPTI_LOG("[flagos] ActivityRegisterCallbacks result: " << res << "\n");
-    CUptiResult en_ck =
-        shim.ActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
-    CUptiResult en_k = shim.ActivityEnable(CUPTI_ACTIVITY_KIND_KERNEL);
-    CUptiResult en_m = shim.ActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY);
-    CUptiResult en_s = shim.ActivityEnable(CUPTI_ACTIVITY_KIND_MEMSET);
-    FLAGOS_CUPTI_LOG("[flagos] init ActivityEnable CONCURRENT_KERNEL=" << en_ck
-              << " KERNEL=" << en_k << " MEMCPY=" << en_m
-              << " MEMSET=" << en_s
-              << " (RUNTIME/EXTERNAL_CORRELATION deferred to start())\n");
+    g_cupti_armed = armDeviceActivities(shim);
+    if (g_cupti_armed) pauseIdleDeviceActivities(shim);
   }
 };
 static CuptiTracerInit g_tracer_init;

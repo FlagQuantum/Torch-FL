@@ -60,10 +60,38 @@ def test_unknown_vendor_falls_back_to_default_profile():
 
 
 def test_known_cuda_vendors():
-    for v in ("nvidia", "metax", "iluvatar", "kunlunxin", "du", "thead", "hygon"):
+    for v in ("nvidia", "metax", "iluvatar", "du", "thead", "hygon"):
         prof = pg._get_profile(v)
         assert prof.flagcx_dev == "cuda"
         assert prof.view == "_flagos_to_cuda_view"
+
+
+def test_kunlunxin_is_not_a_cuda_alias_vendor():
+    """Kunlunxin is de-boxed from the CUDA ABI to a native XPU backend, so its
+    flagos tensors are NOT a cuda alias: the profile must not claim the
+    zero-copy cuda view (that would reinterpret XPU storage as CUDA), and NCCL
+    is not its collective. Like ``musa`` it uses the identity view, with FlagCX
+    as the only route (no native ``_try_build_*`` fallback wired yet)."""
+    prof = pg._get_profile("kunlunxin")
+    assert prof.flagcx_dev == "kunlunxin"
+    assert prof.view == "_flagos_identity_view"
+    assert prof.native is None
+    assert not pg.is_cuda_alias_vendor("kunlunxin")
+
+
+def test_kunlunxin_flagcx_identity_view(monkeypatch):
+    """FlagCX's kunlunxin adaptor receives privateuseone tensors as-is; no
+    storage conversion, and no native fallback is attempted."""
+    obj, calls, _ = _make(
+        monkeypatch, "kunlunxin", flagcx_ok=True, native_ok=False, view_present=True
+    )
+    identity_marker = object()
+    fake_c = sys.modules["torch_fl._C"]
+    fake_c._flagos_identity_view = identity_marker
+
+    view_fn = obj._build_inner(None, 0, 1, None)
+    assert calls["flagcx"] and not calls["native"]
+    assert view_fn is identity_marker  # identity view resolved
 
 
 def test_thead_ppu_routes_without_warning():
@@ -115,6 +143,8 @@ def test_single_tensor_base_collectives_are_overridden():
 def test_base_collectives_delegate_with_converted_views(monkeypatch):
     """Both new virtuals must pass the flagos->cuda view through, not the raw
     privateuseone tensor."""
+
+    monkeypatch.setenv("GEMS_VENDOR", "nvidia")
 
     class _FakeInner:
         def __init__(self):
@@ -200,6 +230,7 @@ def _make(monkeypatch, vendor, *, flagcx_ok, native_ok, view_present=True):
     if torch_fl_pkg is not None:
         monkeypatch.setattr(torch_fl_pkg, "_C", fake_c, raising=False)
     monkeypatch.setenv("GEMS_VENDOR", vendor)
+    monkeypatch.setattr(pg._platform, "build_info", pg._platform.BuildInfo)
     return obj, calls, sentinel_view
 
 
@@ -215,6 +246,24 @@ def test_native_used_when_flagcx_unavailable(monkeypatch):
     obj._build_inner(None, 0, 1, None)
     assert calls["flagcx"] and calls["native"]
     assert obj._inner is not None
+
+
+@pytest.mark.parametrize("world_size", (1, 2))
+def test_nvidia_native_host_skips_torch_nccl(monkeypatch, world_size):
+    obj, calls, _ = _make(monkeypatch, "nvidia", flagcx_ok=False, native_ok=True)
+    build = pg._platform.BuildInfo(platform="cuda", native_hosts=True)
+    monkeypatch.setattr(pg._platform, "build_info", lambda: build)
+    if world_size == 1:
+        local_group = object()
+        monkeypatch.setattr(pg, "_SingleRankCollectives", lambda *_: local_group)
+        assert obj._build_inner(None, 0, world_size, None) is None
+        assert obj._inner is local_group
+        assert not calls["flagcx"]
+    else:
+        with pytest.raises(RuntimeError, match="require FlagCX"):
+            obj._build_inner(None, 0, world_size, None)
+        assert calls["flagcx"]
+    assert not calls["native"]
 
 
 def test_no_backend_raises(monkeypatch):
@@ -369,6 +418,7 @@ def test_direct_is_opt_in_per_vendor():
     vendor that merely lacks a view must NOT silently inherit it. Guards against
     flipping the default and handing raw flagos tensors to HCCL/MUSA/CNCL."""
     assert pg._VENDOR_PROFILES["enflame"].direct is True
+    assert pg._VENDOR_PROFILES["tsingmicro"].direct is True
     for v in ("ascend", "musa", "cambricon"):
         assert pg._VENDOR_PROFILES[v].direct is False, (
             f"{v} has no flagos->device view; direct=True would pass it a raw "
@@ -397,3 +447,66 @@ def test_enflame_no_fallback_when_flagcx_missing(monkeypatch):
     with pytest.raises(RuntimeError, match="no suitable inner backend.*none wired"):
         obj._build_inner(None, 0, 1, None)
     assert calls["flagcx"] and not calls["native"]
+
+
+def test_tsingmicro_profile():
+    """TsingMicro's torch-fl FlagCX build registers device 'flagos' and consumes
+    privateuseone tensors directly, with no native fallback. Same shape as
+    enflame: flagos memory here is txMalloc'd XPU storage, not a cuda alias, so
+    no view applies and FlagCX is the only vendor route."""
+    prof = pg._get_profile("tsingmicro")
+    assert prof.flagcx_dev == "flagos"
+    assert prof.view is None
+    assert prof.native is None
+    assert prof.direct is True
+
+
+def test_tsingmicro_flagcx_selects_flagos_backend(monkeypatch):
+    """TsingMicro defaults to the torch-fl FlagCX mode before importing flagcx.
+
+    Without it flagcx's runtime loader probes torch_txda instead of torch_fl."""
+    monkeypatch.setenv("GEMS_VENDOR", "tsingmicro")
+    monkeypatch.delenv("FLAGCX_TORCH_BACKEND", raising=False)
+
+    pg._configure_flagcx_torch_backend("tsingmicro")
+    assert pg.os.environ["FLAGCX_TORCH_BACKEND"] == "flagos"
+
+
+def test_tsingmicro_flagcx_preserves_explicit_backend(monkeypatch):
+    """An explicit FlagCX backend selection remains authoritative."""
+    monkeypatch.setenv("GEMS_VENDOR", "tsingmicro")
+    monkeypatch.setenv("FLAGCX_TORCH_BACKEND", "torch_txda")
+
+    pg._configure_flagcx_torch_backend("tsingmicro")
+    assert pg.os.environ["FLAGCX_TORCH_BACKEND"] == "torch_txda"
+
+
+def test_tsingmicro_flagcx_returns_identity_view(monkeypatch):
+    """TsingMicro is direct=True, so _resolve_view returns the identity rather
+    than raising for the absent view."""
+    obj, calls, _ = _make(
+        monkeypatch, "tsingmicro", flagcx_ok=True, native_ok=False, view_present=False
+    )
+    view_fn = obj._build_inner(None, 0, 1, None)
+    assert calls["flagcx"] and not calls["native"]
+    sentinel = object()
+    assert view_fn(sentinel) is sentinel
+
+
+def test_tsingmicro_no_fallback_when_flagcx_missing(monkeypatch):
+    """TsingMicro has no native fallback; if FlagCX is unavailable, init fails."""
+    obj, calls, _ = _make(
+        monkeypatch, "tsingmicro", flagcx_ok=False, native_ok=False, view_present=False
+    )
+    with pytest.raises(RuntimeError, match="no suitable inner backend.*none wired"):
+        obj._build_inner(None, 0, 1, None)
+    assert calls["flagcx"] and not calls["native"]
+
+
+def test_device_scoped_guard_covers_exactly_the_device_scoped_vendors():
+    """The guard keeps FlagCX's lazily-created comm stream from binding to the
+    wrong device. It is opt-in per vendor on purpose: applying it to a vendor
+    whose backend binds the device itself would set a device it does not own,
+    and omitting it for one that needs it fails silently (zeros, not an error).
+    """
+    assert pg._DEVICE_SCOPED_VENDORS == ("ascend", "enflame", "tsingmicro")

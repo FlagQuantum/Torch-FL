@@ -17,7 +17,7 @@ This document provides specific guidelines for AI coding agents (Claude Code, Gi
 - Code comments
 - Documentation files
 
-This is **non-negotiable** per CLAUDE.md. PRs/issues in other languages will be closed.
+This is **non-negotiable** per AGENTS.md. PRs/issues in other languages will be closed.
 
 ### 2. Pre-Submission Checklist
 
@@ -122,7 +122,7 @@ Before modifying any file:
    def new_op(...):
        # Uses the same pattern because I understand why:
        # - This pattern handles both contiguous and strided inputs
-       # - The boxing layer needs this specific signature
+       # - The ATen dispatcher expects this signature
        # - Reference: similar_op() in this same file
    ```
 
@@ -265,7 +265,7 @@ git commit -m "add cholesky"  # Contains backend + tests + docs + refactor
 ### When Tests Fail
 
 1. **Read the full traceback** (don't just look at the last line)
-2. **Check test log output** (FLAGOS_LOG_DISPATCH=1)
+2. **Check test log output** (FLAGOS_LOG=dispatch)
 3. **Isolate the failure**: Run just one test at a time
 4. **Compare with CPU**: Does the CPU version work?
 5. **Check backend config**: Is the right backend being used?
@@ -322,7 +322,7 @@ Before submitting a PR, answer:
 2. **Did I check existing patterns?** (Am I reinventing something?)
 3. **Did I test edge cases?** (Empty tensors, large sizes, different dtypes)
 4. **Did I verify on all affected platforms?** (Or justify why not)
-5. **Did I update documentation?** (README, docstrings, CLAUDE.md)
+5. **Did I update documentation?** (README, docstrings, AGENTS.md)
 6. **Did I include actual test output?** (Not just "it passes")
 7. **Can a human reviewer understand my changes?** (Clear explanations)
 8. **Is everything in English?** (PR, commits, comments)

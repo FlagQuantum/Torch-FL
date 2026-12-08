@@ -69,12 +69,14 @@ FLAGOS_BACKEND_CONFIG=... pytest ...
 
 ### Pre-merge Checklist
 - [ ] All tests pass (see test results above)
+- [ ] The linked `PR hardware parity` check passed on the final revision.
+- [ ] Shared regression cases for the fix or feature passed on every lane.
 - [ ] Code follows project style (ran linters)
 - [ ] Documentation updated (if applicable)
-- [ ] CLAUDE.md updated (if adding new conventions)
+- [ ] AGENTS.md updated (if adding new conventions)
 - [ ] Commit messages follow conventions
 - [ ] No debug code or temporary changes
-- [ ] PR description is in **English** (required per CLAUDE.md)
+- [ ] PR description is in **English** (required per AGENTS.md)
 
 ### Linting
 <!-- REQUIRED: Proof that linting passes -->

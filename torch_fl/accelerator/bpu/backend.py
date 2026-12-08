@@ -432,7 +432,7 @@ def _offload(
         msg = (
             "no hbdk4 compiler reachable — %d partition(s) will run on CPU. "
             "hbdk4 ships x86_64-only wheels, so it runs on this board under "
-            "box64. Run scripts/setup_bpu_hbdk4.sh once, then set "
+            "box64. Run scripts/vendor/setup_bpu_hbdk4.sh once, then set "
             "FLAGOS_BPU_X86_PYTHON and FLAGOS_BPU_X86_EMULATOR. The stock "
             "64 KB-page kernel is fine (box64 0.4+); see docs/vendors/bpu/integration.md."
         )
@@ -509,7 +509,18 @@ def _offload(
 
 
 def register() -> None:
-    """Register the backend so torch.compile(backend="bpu") resolves."""
+    """Register the backend so torch.compile(backend="bpu") resolves.
+
+    Also installs the eager operator library when FLAGOS_BPU_OPLIB names one.
+    The two paths are independent: the compile backend handles whole graphs,
+    the operator library serves individual aten ops, and a board with neither
+    keeps its cpu_fallback behaviour.
+    """
     from torch._dynamo import register_backend
 
     register_backend(name="bpu", compiler_fn=bpu_backend)
+
+    from .eager import oplib_root, register_eager
+
+    if oplib_root() is not None:
+        register_eager()

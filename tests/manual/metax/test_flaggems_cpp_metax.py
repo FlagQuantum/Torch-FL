@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify the FlagGems C++ dispatch path (kFlagOs) on MetaX.
+"""Verify the FlagGems C++ dispatch path (kFlagGemsCpp) on MetaX.
 
 This is the MetaX counterpart of tests/integration/ops/test_flaggems_cpp_dispatch.py.
 
 Background: the C++ FlagGems path calls flag_gems' C++ entry points in
 liboperators.so, which JIT-compile and launch Triton kernels without touching
 Python or the GIL. It was previously CUDA-only on the torch_fl side because
-CMakeLists forced FLAGGEMS_KERNEL=OFF for ACCELERATOR=metax. FlagGems itself
+CMakeLists forced FLAGOS_BUILD_FLAGGEMS_CPP=OFF for FLAGOS_ACCELERATOR=metax. FlagGems itself
 does support MetaX (cpp/ -DFLAGGEMS_BACKEND=MACA), and its kernels reach the
 device through the same DeviceBoxingGuard the metax boxing path already uses,
 so the C++ path works here once liboperators.so is built for MACA.
@@ -37,24 +37,24 @@ Build prerequisites:
      `cmake --install`. When running straight out of the build dir, link it:
        ln -sfn <FlagGems>/triton_src <FlagGems>/cpp/triton_src
   2. torch_fl against it:
-       ACCELERATOR=metax FLAGOS_METAX_BOXING=1 MACA_PATH=/opt/maca \
-       FLAGGEMS_KERNEL=1 FLAGGEMS_DIR=<FlagGems>/cpp/build-maca \
+       FLAGOS_ACCELERATOR=metax FLAGOS_BUILD_VENDOR=OFF MACA_PATH=/opt/maca \
+       FLAGOS_BUILD_FLAGGEMS_CPP=1 FLAGGEMS_DIR=<FlagGems>/cpp/build-maca \
        python setup.py build_ext --inplace
 
 Run (from repo root):
-    ACCELERATOR=metax FLAGOS_METAX_BOXING=1 \
-    MACA_PATH=/opt/maca METAX_PATH=/opt/maca \
+    FLAGOS_ACCELERATOR=metax \
+    MACA_PATH=/opt/maca \
     LD_LIBRARY_PATH=/opt/maca/lib:/opt/maca/lib64:$LD_LIBRARY_PATH \
     PYTHONPATH=$PWD \
     python tests/manual/metax/test_flaggems_cpp_metax.py
 
 Each op is checked twice:
-  * routing -- with FLAGOS_LOG_DISPATCH=1 the dispatcher logs "-> flagos" for
-    the C++ backend (vs "-> flagos_python" / "-> cuda"). Correct numerics alone
+  * routing -- with FLAGOS_LOG=dispatch the dispatcher logs "-> flagos" for
+    the C++ backend (vs "-> flagos_python" / "-> boxing"). Correct numerics alone
     would not prove the C++ path ran, since the boxing fallback is also correct.
   * numerics -- compared against the CPU result.
 Routing is checked in a subprocess because the backend table is read once, at
-the first dispatch, from FLAGOS_BACKEND_CONFIG.
+the first dispatch, from the conf torch_fl.backend_config_path() reports.
 """
 
 import os
@@ -72,11 +72,10 @@ def check(name, ok, detail=""):
 
 
 def _run_snippet(code):
-    """Run code in a fresh interpreter with the C++ FlagGems path enabled."""
+    """Run code in a fresh interpreter, with the dispatch log on."""
     env = os.environ.copy()
-    env["FLAGOS_USE_FLAGGEMS_CPP"] = "1"
-    env["FLAGOS_LOG_DISPATCH"] = "1"
-    env["FLAGOS_METAX_BOXING"] = "1"
+    env["FLAGOS_LOG"] = "dispatch"
+
     env["PYTHONPATH"] = REPO_ROOT + os.pathsep + env.get("PYTHONPATH", "")
     # The dispatch log is what proves the C++ path ran; keep stderr separate.
     proc = subprocess.run(
@@ -104,30 +103,37 @@ def test_conf_selected():
     proc = _run_snippet(
         _PREAMBLE
         + """
-import os
-print("CONF=" + os.environ.get("FLAGOS_BACKEND_CONFIG", "<unset>"))
+print("CONF=" + (torch_fl.backend_config_path() or "<unset>"))
 """
     )
     conf = ""
     for line in proc.stdout.splitlines():
         if line.startswith("CONF="):
             conf = line[len("CONF=") :]
-    ok = conf.endswith("backends_metax_flaggems_cpp.conf")
+    ok = conf.endswith("backends_metax.conf")
     check("CPP+boxing selects metax cpp conf", ok, conf or proc.stderr[-300:])
 
 
-def _routing_case(name, snippet, op_label):
-    """Assert the dispatch log shows op_label routed to the C++ 'flagos' backend."""
+def _routing_case(name, snippet, op_label, expected="flagos"):
+    """Assert the dispatch log shows op_label routed to the ``expected`` backend.
+
+    ``expected`` is the dispatch-log name, defaulting to the C++ backend's
+    ``flagos``. The Python path's log name is ``flagos_python``, which two cases
+    below pass: ``_softmax`` and ``embedding`` are not in
+    ``METAX_CPP_MEASURED`` while the MACA C++ build is not wired into CI, so this
+    build routes them to the Python path. They stay here so the C++ routing is
+    re-measured the moment that wiring restores them.
+    """
     proc = _run_snippet(_PREAMBLE + snippet)
     log = proc.stdout + proc.stderr
     # Dispatch log lines look like: "flagos dispatch: mm -> flagos"
     hit = [
         ln
         for ln in log.splitlines()
-        if op_label in ln and "->" in ln and ln.rstrip().endswith("flagos")
+        if op_label in ln and "->" in ln and ln.rstrip().endswith(expected)
     ]
     ok = bool(hit)
-    detail = hit[0].strip() if hit else f"no '-> flagos' line for {op_label}"
+    detail = hit[0].strip() if hit else f"no '-> {expected}' line for {op_label}"
     if not ok:
         # Surface what it actually routed to, to distinguish "fell back to
         # boxing" from "crashed".
@@ -136,7 +142,7 @@ def _routing_case(name, snippet, op_label):
             detail = f"routed elsewhere: {other[0].strip()}"
         elif proc.returncode != 0:
             detail = f"exit {proc.returncode}: {log.strip()[-300:]}"
-    check(f"{name} routes to C++ flagos", ok, detail)
+    check(f"{name} routes to {expected}", ok, detail)
 
 
 def test_mm_routes_to_boxing():
@@ -172,7 +178,12 @@ print("MM_OK=" + str(bool(torch.allclose(c.cpu(), ref, atol=1e-2, rtol=1e-2))))
 
 
 def test_routing():
-    """Each C++-backed op must log '-> flagos' (the kFlagOs backend)."""
+    """Each op must log the backend the conf routes it to.
+
+    That is `-> flagos` (kFlagGemsCpp) for the ops in METAX_CPP_MEASURED, and
+    `-> flagos_python` for the two the measured set does not carry yet. See
+    `_routing_case`.
+    """
     _routing_case(
         "bmm", "a = torch.randn(4, 32, 32, device=dev)\nc = torch.bmm(a, a)\n", "bmm"
     )
@@ -186,6 +197,7 @@ def test_routing():
         "_softmax",
         "a = torch.randn(32, 32, device=dev)\nc = torch.softmax(a, dim=-1)\n",
         "_softmax",
+        "flagos_python",
     )
     _routing_case("sum", "a = torch.randn(64, 64, device=dev)\nc = a.sum()\n", "sum")
     _routing_case(
@@ -194,6 +206,7 @@ def test_routing():
         "i = torch.randint(0, 16, (4,), device=dev)\n"
         "c = torch.nn.functional.embedding(i, w)\n",
         "embedding",
+        "flagos_python",
     )
     _routing_case("max", "a = torch.randn(64, device=dev)\nc = a.max()\n", "max")
     _routing_case(

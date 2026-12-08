@@ -21,9 +21,9 @@ is not an AMP target and is not accepted by its native matmul API.
 
 | Backend | Storage and copy | Eager elementwise | Matmul family | AMP targets |
 | --- | --- | --- | --- | --- |
-| CUDA | Native PyTorch CUDA dtype support | Native CUDA coverage | Native CUDA coverage | float16, bfloat16 |
+| CUDA | CUDA runtime | FlagGems or CPU fallback by route | FlagGems with optional measured native precision routes | float16, bfloat16 |
 | Ascend | float16, bfloat16, float32, float64, integer, uint8, bool | Vendor coverage; unsupported ACLNN combinations use the CPU fallback | float16, bfloat16, float32 natively; float64 and unsupported types use the CPU fallback | float16, bfloat16 |
-| MetaX boxing | MACA libtorch CUDA-compatible coverage | MACA libtorch CUDA-compatible coverage | MACA libtorch CUDA-compatible coverage | float16, bfloat16 |
+| MetaX | MACA runtime | FlagGems or CPU fallback by route | FlagGems and optional AOT native hosts | See [MetaX installation](../vendors/metax/installation.md) |
 | DCU | Vendor library coverage | Vendor library coverage | Vendor library coverage | Backend-specific |
 | MUSA | float16, bfloat16, float32, float64, integer, bool | mudnn coverage; unrouted operations use the CPU fallback | float16, bfloat16, and float32 measured for AMP paths; broader support is vendor-dependent | float16, bfloat16 |
 | Enflame GCU | float16, bfloat16, float32, float64, integer, bool | topsaten coverage; int64, float64, and unrouted operations use the CPU fallback | float16, bfloat16, float32 measured for AMP paths on S60 | float16, bfloat16 |
@@ -33,10 +33,33 @@ AMP integration suite passes, including both autocast dtypes and the GradScaler
 finite/overflow paths. topsaten has no float64 kernels, so float64 is stored
 natively but computed through the CPU fallback.
 
-The MetaX AMP entry is measured for the CUDA-boxing path on C550 with MACA
-3.8.0; it does not cover the legacy handwritten MetaX kernel mode. The DCU entry
-remains vendor-dependent. MUSA AMP coverage below is measured for the specific
-S5000 and mudnn release rather than inferred from its route configuration.
+The [MetaX installation guide](../vendors/metax/installation.md) records the
+earlier C550 dtype and AMP measurements and describes the optional AOT wheel.
+MUSA AMP coverage below is measured for the specific S5000 and mudnn release rather
+than inferred from its route configuration.
+
+## Software Low-Precision GEMM
+
+The Hygon and MetaX FlagGems builds expose software `torch._scaled_mm` and its
+`out=` variant for two `torch.float8_e4m3fn` inputs and one device FP32 scale per
+input. The installed FlagTree distribution supplies the Triton TLE compiler.
+For fewer than 16 rows, each program reuses an input row across columns and
+uses TLE tile extraction for the FP32 reduction. Larger matrices use a
+two-dimensional Triton tile with FP16 operands and FP32 dot accumulation.
+On MetaX, the kernel corrects matrix-unit rounding against the power-of-two
+spacing of the FP8 products before applying the tensor scales. The operand
+decoding and the output conversion stay on chip. Both paths write directly
+to the requested FP8, FP16, BF16, or FP32 output.
+FP8 output rounds to nearest with ties to even and saturates at the finite
+range, matching NVIDIA's native scaled GEMM.
+The TLE reduction uses one wave on both targets with the pinned compiler.
+
+Omitting `out_dtype` uses the input dtype, or the supplied output tensor's
+dtype for the `out=` variant. A length-N bias is supported for FP16 and BF16
+output, with the same dtype as that output. Other formats and scaling recipes,
+`scale_result`, and fast accumulation raise an error on this path. Availability
+on a build is exposed by the internal `torch.ops.flagos._has_software_scaled_mm`
+capability.
 
 ## GCU Boundaries
 
@@ -103,7 +126,7 @@ integer types, but individual ACLNN operators have narrower contracts:
   wrapper and are outside the supported contract.
 
 The fallback is correctness-oriented and may be slower than a native kernel.
-New Ascend operator routes must be added through `scripts/codegen_ascend.py` and
+New Ascend operator routes must be added through `scripts/codegen/codegen_ascend.py` and
 regenerated; generated output is not an independent source of truth.
 
 ## Testing Contract

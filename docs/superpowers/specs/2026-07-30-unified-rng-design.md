@@ -14,7 +14,7 @@ The flagos (PrivateUse1) backend has **two disjoint RNG worlds**, and
   `bernoulli_.float`/`rand_like`/`randn_like`). These read seed+offset from
   `torch.cuda.default_generators[device]`, a per-device `torch.Generator(
   device="cuda")` installed by the vendor compat shim
-  (`torch_fl/accelerator/cuda/_cuda_compat.py`). `torch.manual_seed ->
+  (`torch_fl/accelerator/nvidia/_cuda_compat.py`). `torch.manual_seed ->
   torch.cuda.manual_seed_all` reseeds these, so they ARE reproducible.
 
 - **Native CUDA world** — ops routed to `= cuda` in the backends conf
@@ -120,7 +120,7 @@ explicit `.generator` overloads too is safe and uniform.
    a Python round-trip per RNG call; must stay correct across
    `torch.cuda.manual_seed` (which mutates the same object in place, so a cached
    `at::Generator` handle remains valid).
-2. **Codegen** `scripts/codegen_ops.py` — add a predicate "native kernel with a
+2. **Codegen** `scripts/codegen/codegen_ops.py` — add a predicate "native kernel with a
    `Generator?` arg" and emit the injection line in the affected body templates
    (`gen_functional_pure`, `gen_inplace`, `gen_out_variant`, `gen_tuple_return`,
    and the factory-RNG template). Regenerate `csrc/aten/generated/cuda_kernels.cc`.

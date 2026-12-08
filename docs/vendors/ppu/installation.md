@@ -2,25 +2,22 @@
 
 ## Overview
 
-PPU (`PPU_SDK`) presents itself as a **CUDA-compatible** device, reusing the CUDA build directly with no dedicated `ACCELERATOR=ppu` branch. The PPU `torch` wheel is a full CUDA-enabled build (`torch.version.cuda == '13.0'`, `torch.cuda.is_available() == True`), and `PPU_SDK/CUDA_SDK` is a complete CUDA 13 toolkit. This makes PPU the simplest compatibility-boxing case:
+PPU presents itself as a **CUDA-compatible** device: it rides the CUDA toolchain (`PPU_SDK/CUDA_SDK` is a complete CUDA 13 toolkit) but has its own `FLAGOS_ACCELERATOR=ppu` value like every other vendor. The PPU `torch` wheel is a full CUDA-enabled build (`torch.version.cuda == '13.0'`, `torch.cuda.is_available() == True`).
 
-- **No stock `+cpu` wheel and no external `libtorch_cuda.so`** are required — the PPU torch wheel ships its own CUDA runtime
-- PPU registers ops under the `CUDA` dispatch key (not `PrivateUse1`), so the generated CUDA boxing kernels are reused unchanged
-- Build selector remains `ACCELERATOR=cuda`; `PPU_SDK` detection disables bundling external CUDA assets
-
-**Status:** Experimental. No CI manifest exists for this platform; validation rests on the build-from-source instructions and setup-specific testing.
+The T-Head wheel uses FlagGems on the PPU SDK runtime.
+`backends_thead.conf` records the accelerated operators and CPU fallbacks.
 
 ## Prerequisites
 
 - PPU hardware with driver installed
-- PPU SDK installed at `/usr/local/PPU_SDK` (or `$PPU_SDK`/`$PPU_HOME`)
+- PPU SDK installed at `/usr/local/PPU_SDK` (or `$PPU_SDK`)
 - PPU torch wheel (locally built or vendor-provided, CUDA-enabled)
 - Python 3.8 or later matching the PPU torch build
 - `cmake >= 3.18`, `ninja`
 
 ## Installation
 
-### Pure CUDA-Boxing Build (No FlagGems)
+### From Source (Default Build, FlagGems-primary)
 
 ```bash
 git clone https://github.com/flagos-ai/PyTorch-Plugin-FL.git
@@ -29,27 +26,13 @@ cd PyTorch-Plugin-FL
 # CUDA_HOME points at the PPU CUDA_SDK; FLAGOS_SKIP_CUDA_ASSETS=1 skips
 # bundling an external libtorch_cuda.so AND skips pinned nvidia-*-cu12 deps
 # (PPU supplies CUDA 13 via PPU_SDK/CUDA_SDK).
-ACCELERATOR=cuda \
+FLAGOS_ACCELERATOR=ppu \
   CUDA_HOME=/usr/local/PPU_SDK/CUDA_SDK \
-  CUDA_KERNEL=ON \
-  FLAGGEMS_KERNEL=OFF \
-  FLAGGEMS_PYTHON=OFF \
   FLAGOS_SKIP_CUDA_ASSETS=1 \
   pip install --no-build-isolation -vvv -e .
 ```
 
-**Key differences from NVIDIA CUDA build:**
-- `CUDA_HOME` points to `PPU_SDK/CUDA_SDK`, not `/usr/local/cuda`
-- `FLAGOS_SKIP_CUDA_ASSETS=1` disables bundling external CUDA assets (PPU torch provides them)
-- PPU torch already has `torch.cuda.is_available() == True`, so no CPU wheel is involved
-
-### Runtime Configuration
-
-Set `FLAGOS_DISABLE_CUDA_ASSETS=1` so the import-time preload of bundled `libtorch_cuda.so` is a no-op (there is none — PPU torch provides it):
-
-```bash
-export FLAGOS_DISABLE_CUDA_ASSETS=1
-```
+The wheel runs FlagGems kernels through the PPU runtime. Operators with a `none` route in `backends_thead.conf` use CPU fallback.
 
 ## Verification
 
@@ -103,11 +86,37 @@ Torch-FL defaults PPU FlagTree to serial compilation as a compatibility measure.
 Set `TORCHINDUCTOR_COMPILE_THREADS` explicitly only when testing an upstream fix
 or deliberately selecting a different worker configuration.
 
+### AOT stream chain
+
+Hardware CI builds one `FLAGOS_BUILD_NATIVE_HOST=1` wheel using the
+published PPU FlagTree wheel pinned in `.github/version-pins.env`. The AOT
+build packages the published HGGC binary loader and submits kernels through
+the PPU SDK on the current FlagOS stream. It supports software tensor
+descriptors as provided by the published compiler.
+
+CI preflights and installs the wheel before running all integration groups.
+The wheel preserves the configured CPU fallback for uncovered operators.
+The common `test_compiled_stream_chain` exercises eager, Inductor and native
+host submissions on one non-default stream with strict routing enabled.
+
+### Native Host for eager execution
+
+Build with the official PyTorch 2.10.0 CPU wheel and the pinned PPU FlagTree
+and FlagGems wheels. Set `FLAGOS_BUILD_NATIVE_HOST=1` and
+`FLAGOS_VENDOR_TORCH_LIB` to the `torch/lib` directory of the validated T-Head
+PyTorch 2.10.0 distribution. The build verifies the vendor wheel's revision,
+CUDA ABI and device libraries before packaging `libc10_cuda.so` and
+`libtorch_cuda.so` under `native_host/_generated/thead_vendor`. The installed
+wheel uses the official CPU PyTorch core.
+
+Set `FLAGOS_NATIVE_HOST_DEVICE_BUNDLE` to the directory of prebuilt device
+kernels at build time. Use `FLAGOS_NATIVE_HOST_REQUIRE_DEVICE_ARTIFACTS=1`
+when running eager workloads to require those artifacts for FlagGems launches.
+
 ### AMP and GradScaler
 
-PPU uses the shared CUDA-boxing implementation, while the public AMP device name
-is `flagos`. Autocast supports `torch.float16` and `torch.bfloat16`; the AMP
-foreach kernels used by `GradScaler` are routed through the same PPU CUDA runtime:
+Use `flagos` as the AMP device name. The supported autocast dtypes are
+`torch.float16` and `torch.bfloat16`:
 
 ```python
 import torch
@@ -129,13 +138,14 @@ scaler.update()
 ```
 
 Run the PPU-only AMP contract after installing the PPU torch wheel and loading
-the driver. `PPU_SDK` or `PPU_HOME` is required so the test cannot be mistaken
+the driver. `FLAGOS_ACCELERATOR=ppu` (with `PPU_SDK` present) is what the contract's
+platform check reads, so the test cannot be mistaken
 for validation on an ordinary NVIDIA CUDA build:
 
 ```bash
 FLAGOS_DISABLE_CUDA_ASSETS=1 \
   PPU_SDK=/usr/local/PPU_SDK \
-  pytest tests/integration/test_amp.py -v --tb=short
+  pytest tests/integration/test_amp_contract.py -m amp -v --tb=short
 ```
 
 This test requires a real PPU device. A CPU-only environment or a stock NVIDIA
@@ -143,18 +153,16 @@ CUDA environment does not establish PPU AMP support. BF16 availability and
 GradScaler behavior must be checked against the installed PPU hardware and
 vendor torch wheel.
 
-### Operator Validation (Pure Boxing)
+### Operator validation
 
 ```bash
-FLAGOS_DISABLE_CUDA_ASSETS=1 \
-  pytest tests/unit tests/integration/ops \
-    tests/integration/test_factory_ops.py \
-  -q -m "not flaggems and not flaggems_python"
+python -m pytest tests/integration/ops/test_reference_ops.py -v --tb=short
+python -m pytest tests/integration/ -m multi_device -v --tb=short
 ```
 
-## Optional: FlagGems on PPU
+## FlagGems on PPU
 
-Set `FLAGGEMS_PYTHON=ON` at build time (the default) and `FLAGOS_USE_FLAGGEMS=1` at runtime; `import torch_fl` then selects `backends_flaggems.conf` and routes discovered ops to FlagGems' Triton kernels.
+`import torch_fl` loads `torch_fl/configs/backends_thead.conf`.
 
 PPU needs no compatibility shim beyond the generic CUDA one: `libcuda.so` is a real driver, so `is_nvidia_cuda_available()` succeeds, `GEMS_VENDOR=nvidia` is set automatically, and `triton.language.extra.cuda.libdevice` resolves.
 
@@ -177,10 +185,8 @@ The vendor `triton` sdist is a downloader shim that fetches the real wheel and `
 ### FlagGems Build
 
 ```bash
-ACCELERATOR=cuda \
+FLAGOS_ACCELERATOR=ppu \
   CUDA_HOME=/usr/local/PPU_SDK/CUDA_SDK \
-  CUDA_KERNEL=ON \
-  FLAGGEMS_PYTHON=ON \
   FLAGOS_SKIP_CUDA_ASSETS=1 \
   pip install --no-build-isolation -vvv -e .
 ```
@@ -189,7 +195,6 @@ ACCELERATOR=cuda \
 
 ```bash
 FLAGOS_DISABLE_CUDA_ASSETS=1 \
-  FLAGOS_USE_FLAGGEMS=1 \
   python -c "
 import torch_fl, torch
 x = torch.randn(256, 256, device='flagos')
@@ -203,7 +208,6 @@ print(f'Row sum (expect 1.0): {result[0].sum().cpu().item():.6f}')
 
 ```bash
 FLAGOS_DISABLE_CUDA_ASSETS=1 \
-  FLAGOS_USE_FLAGGEMS=1 \
   pytest tests/integration/ops -q
 ```
 
@@ -246,7 +250,7 @@ LD_LIBRARY_PATH=<path-to-FlagCX>/build/lib:$LD_LIBRARY_PATH \
 
 ## Run Tests
 
-### Pure Boxing Path
+### Boxing Path (opt-in build)
 
 ```bash
 FLAGOS_DISABLE_CUDA_ASSETS=1 \
@@ -259,7 +263,6 @@ FLAGOS_DISABLE_CUDA_ASSETS=1 \
 
 ```bash
 FLAGOS_DISABLE_CUDA_ASSETS=1 \
-  FLAGOS_USE_FLAGGEMS=1 \
   pytest tests/integration/ops -q
 ```
 

@@ -117,7 +117,7 @@ run the kernels.
 2. **Pin the environment.** `torch==2.9.x+cpu` — CPU-only, deliberately. The
    CUDA-compatible path supplies GPU symbols out-of-band (command 3), so a CUDA
    pip torch in the env is a liability, not a help.
-3. **Re-run ATen codegen against the new schema.** `scripts/codegen_ops.py`
+3. **Re-run ATen codegen against the new schema.** `scripts/codegen/codegen_ops.py`
    reads torchgen's packaged `native_functions.yaml`, so a torch bump changes its
    output. Regenerate `csrc/aten/generated/{ops.h,ops.cc,cuda_kernels.cc,register.inc}`.
 4. **Reconcile per-operator signature splits.** The known failure mode is
@@ -132,7 +132,7 @@ run the kernels.
 
 ### Exit criteria
 
-- `python scripts/codegen_ops.py` emits the full conf op count with no WARNINGs
+- `python scripts/codegen/codegen_ops.py` emits the full conf op count with no WARNINGs
 - second codegen run leaves `git diff` empty
 - `import torch_fl` clean, no signature mismatch
 - `torch.__version__` still ends in `+cpu`
@@ -166,8 +166,8 @@ synchronized — with every operator still falling back to CPU.
 
 ### Naming note
 
-Do not use `xpu` as the `ACCELERATOR` value for Kunlun. `torch.xpu` is PyTorch's
-own Intel GPU namespace, and a `ACCELERATOR=xpu` selector inside a PyTorch
+Do not use `xpu` as the `FLAGOS_ACCELERATOR` value for Kunlun. `torch.xpu` is PyTorch's
+own Intel GPU namespace, and a `FLAGOS_ACCELERATOR=xpu` selector inside a PyTorch
 plugin will be read as Intel by every future reader. Use `kunlun`.
 
 ### Phase 2a — SDK reconnaissance (read-only)
@@ -207,10 +207,10 @@ for a runtime with its own idioms and a self-managed allocator.
 
 ### Phase 2c — Build wiring
 
-- `csrc/runtime/accelerator/CMakeLists.txt` — an `elseif(ACCELERATOR STREQUAL
+- `csrc/runtime/accelerator/CMakeLists.txt` — an `elseif(FLAGOS_ACCELERATOR STREQUAL
   "<vendor>")` arm for the source subdirectory and one for include/link paths
   (both lists exist separately in that file; both need the arm)
-- `setup.py` — the `ACCELERATOR` branch for SDK detection, with a clear
+- `setup.py` — the `FLAGOS_ACCELERATOR` branch for SDK detection, with a clear
   actionable error when the SDK is absent, matching the DTK/BPU precedent
 - `torch_fl/configs/backends_<vendor>.conf` — created, and for this command
   deliberately near-empty: every operator falls back to CPU
@@ -260,7 +260,7 @@ CPU-only pip torch plus an externally supplied `libtorch_cuda.so` registers real
 CUDA implementations for `aten::mm` / `add` / `_softmax` / `bmm` and computes
 correct results (`mm max_err = 9.5e-06`). The hard constraint is **load timing**:
 the library must be loaded before `import torch`, hence `LD_PRELOAD` and
-`scripts/with_cuda_libtorch.sh`.
+`scripts/vendor/with_nvidia_libtorch.sh`.
 
 ### Phase 3a — Establish CUDA compatibility (a gate, not an assumption)
 
@@ -299,7 +299,7 @@ wheel:
    built on 2.9.0 pairs only with the `2.9` branch — this is precisely why
    command 1 exists as a separate axis, and why the branch is chosen first.
 3. Stage into the assets dir and bundle. `setup.py::_bundle_cuda_assets()`
-   already implements this, gated on `ACCELERATOR == "cuda"` and reading
+   already implements this, gated on `FLAGOS_ACCELERATOR == "cuda"` and reading
    `FLAGOS_CUDA_ASSETS_DIR`. Extending that gate to accept a vendor selector is
    the code change this command needs — the copy logic itself is done, including
    the size-comparison skip that avoids re-copying ~1GB.
@@ -310,14 +310,14 @@ wheel:
 
 ### Phase 3c — Route operators through boxing
 
-Populate `backends_<vendor>.conf` from `backends_cuda.conf`, then narrow it by
+Populate `backends_<vendor>.conf` from `backends_nvidia.conf`, then narrow it by
 measurement. Vendor CUDA-compatibility is rarely total; the honest output is a
 conf where each entry was tested, and unsupported ops fall back explicitly.
 
 ### Exit criteria
 
 - vendor `.so` version matches the branch torch version exactly
-- `import torch_fl` clean through `with_cuda_libtorch.sh`
+- `import torch_fl` clean through `with_nvidia_libtorch.sh`
 - `torch.__version__` still `+cpu` — no vendor CUDA torch installed into the env
 - `tests/integration/ops/` passing for routed ops, with failures either fixed or
   removed from the conf, never left silently routed
@@ -398,7 +398,7 @@ have passed a CPU-comparison test on real hardware. Unrouted operators reach
 - no duplicate backend-slot registration
 - conf regeneration idempotent
 - `docs/reference/operator-support.md` updated from **measured** results, per
-  CLAUDE.md's operator-support rule — routing configuration is not evidence
+  AGENTS.md's operator-support rule — routing configuration is not evidence
 
 ---
 
@@ -440,7 +440,7 @@ reconnaissance phase is read-only over headers.
    capability gap. A stub returning `Success` for an operation that did not
    happen is worse than a link error.
 3. **Support claims come from measurement.** Every "supported" entry traces to a
-   test run on real hardware, per CLAUDE.md. Routing config is not evidence.
+   test run on real hardware, per AGENTS.md. Routing config is not evidence.
 4. **Idempotency is a gate, not a nicety.** Every generator's second run must
    produce no diff.
 5. **The agent stages, humans decide.** Redistributing a vendor `.so`, promoting

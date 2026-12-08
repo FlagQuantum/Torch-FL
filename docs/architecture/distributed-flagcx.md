@@ -22,14 +22,18 @@ backend:
   (allreduce / allgather / reduce_scatter / alltoall / broadcast / gather / scatter / reduce /
   send / recv / barrier, …). Each override converts privateuseone tensors into the device view
   the inner backend needs (`_C._flagos_to_cuda_view`), delegates to `self._inner`, and returns
-  the inner backend's Work. Inner backend priority: FlagCX → HCCL (ascend) → NCCL
-  (nvidia/metax).
+  the inner backend's Work. Inner backend priority: FlagCX → the vendor's native backend
+  (HCCL for ascend, NCCL for nvidia/metax, MCCL for MUSA) → host-staged gloo, the last tier
+  and the only one that needs no vendor library (§0.4).
 
 - **Registration**: `import torch_fl` calls `register_flagos_backend()`, which runs
-  `Backend.register_backend("flagos", creator, devices=["privateuseone"])` and sets
-  `default_device_backend_map["privateuseone"] = "flagos"`. After that, the standard
+  `Backend.register_backend("flagos", creator, devices=[torch._C._get_privateuse1_backend_name()])`
+  and sets `default_device_backend_map[<the same runtime device type>] = "flagos"`. The key is the
+  runtime name the device is registered under (`flagos`), not the literal `privateuseone`: torch_fl
+  renames PrivateUse1 and every c10d lookup normalises to the renamed type, so keying by the
+  literal left `get_default_backend_for_device` unreachable (#506). After that, the standard
   `torch.distributed.init_process_group("flagos")` (or automatic detection via
-  `device_id=torch.device("privateuseone:0")`) works with no `torch.distributed.*` monkeypatching
+  `device_id=torch.device("flagos:0")`) works with no `torch.distributed.*` monkeypatching
   at all.
 
 - **DDP**: `import torch_fl` patches
@@ -80,6 +84,67 @@ Integrate against this contract; do not guess:
 
 The manual suite does not yet exercise point-to-point operations, gather/scatter roots, all-to-all, multi-node rendezvous, process failure recovery, or more than two devices. Those paths remain unvalidated on Enflame hardware.
 
+### 0.4 Host-staged gloo and gloo redirection (measured on MUSA MTT S5000)
+
+A host with no FlagCX, no vendor torch and no vendor communication library used to have no
+working collective at all: `ProcessGroupFlagOS` raised "no suitable inner backend" from
+`backend="flagos"`, and `backend="gloo"` — what torchrun and the transformers FSDP2 tests ask
+for — built a `ProcessGroupGloo` whose C++ collectives reject flagos tensors with
+`ProcessGroupGloo::allreduce: unsupported device type flagos` (issue
+[#263](https://github.com/flagos-ai/Torch-FL/issues/263)).
+
+Two additions close that gap. Both are in `torch_fl/comm/process_group.py` and both are gated
+by a runtime switch:
+
+- **`_try_build_staged_gloo` — the last tier of `_build_inner`.** gloo ships inside c10d, so it
+  is always present; this tier builds a real `ProcessGroupGloo` and wraps it in
+  `_HostStagedGloo`, a `ProcessGroup` facade that moves every flagos operand through host memory
+  (device → host → collective → device) and synthesises the two virtuals gloo does not implement
+  (`allgather_into_tensor_coalesced`, `reduce_scatter_tensor_coalesced`) from gloo's own
+  `_allgather_base` / `_reduce_scatter_base`. It costs a copy per collective, so it runs only
+  after FlagCX and the vendor-native backend have declined, and it warns once when it is used.
+  `FLAGOS_DIST_STAGED_GLOO=0` declines the tier so the failure is explicit instead.
+- **`redirect_gloo_requests` — answered on the requested side.** gloo cannot be repaired from
+  the gloo side: gloo's own `BackendConfig` expansion is what registers a `ProcessGroupGloo`
+  under the flagos device type (`pg._device_types` reads `[('flagos', 'flagos'), ('cpu',
+  'cpu')]` on a plain gloo group), its creator branch asserts `isinstance(backend_class,
+  ProcessGroupGloo)`, and `c10d.Backend` cannot be subclassed from Python at all. So the request
+  is answered with the `flagos` backend *before* the backend config is built: `import torch_fl`
+  interposes on `torch.distributed.init_process_group` and `torch.distributed.new_group` and
+  rewrites a `"gloo"` backend argument to `"flagos"`, but only when the process accelerator is
+  the flagos device (`torch._C._get_accelerator().type`), because gloo is a legitimate choice on
+  a cpu/cuda host. `FLAGOS_DIST_REDIRECT_GLOO=0` keeps the requested backend verbatim while
+  debugging a distributed problem.
+
+**Measured** (two ranks, no FlagCX / no `torch_musa.distributed` / no NCCL, i.e. the worst case;
+`torch_fl/comm/process_group.py` as landed):
+
+| Request | Result |
+| --- | --- |
+| `init_process_group(backend="flagos")` | `ProcessGroupFlagOS` over `_HostStagedGloo`; `all_reduce` → `[3.0, 3.0]` on both ranks |
+| `init_process_group(backend="gloo")` | redirected to `flagos`; `all_reduce`, `all_gather_into_tensor`, `reduce_scatter_tensor`, cpu `all_reduce`, `barrier`, and `torch.ops._c10d_functional.all_gather_into_tensor` all correct on both ranks |
+| `new_group([0, 1], backend="gloo")` | redirected to `flagos`; subgroup `all_reduce` → `[3.0, 3.0]` on both ranks |
+| `FLAGOS_DIST_REDIRECT_GLOO=0` | both ranks get a plain `ProcessGroupGloo` again and fail on the flagos tensor — the switch is load-bearing |
+
+**Partially validated on the FSDP2 suite.** Of the six `Qwen3ModelTest::test_fsdp2_*` nodeids
+that #263 counted, three now pass (`test_fsdp2_save_load`, `test_fsdp2_sharding_structure_0_untied`,
+`test_fsdp2_sharding_structure_1_tied`); the other three got past the collectives and then failed in
+FSDP2's stream setup on a **separate** defect — `torch_fl.flagos.Stream.__init__` routed every
+non-GCU platform without a CUDA runtime to the Ascend ACL stream, so on MUSA it raised
+`RuntimeError: libascendcl.so not found. ACL runtime is required` at
+`_fsdp_param_group.py::FSDPCommContext.lazy_init`. MUSA had no Python-side stream/event
+implementation (`torch_fl/accelerator/` had `ascend`, `gcu`, `metax`, `dcu`, `cuda`, `bpu`,
+`ppu`), so those three were blocked on that work, not on the collective path.
+
+That work landed as PR #467 over `6b69999`, and with it the three nodeids are no longer blocked by
+it: MUSA now has `torch_fl/accelerator/mthreads/musa_stream.py`, and the vendor dispatches name their
+arms rather than ending in an `else` that meant Ascend. On an MTT S5000 the failing frame
+(`FSDPCommContext.lazy_init`) and FSDP2 itself now run — `tests/manual/musa/test_fsdp2_musa.py
+--world-size 2` trained to a finite, non-increasing loss across two MTT S5000 devices. That run's
+collectives went over the host-staged gloo tier above, since this environment has no vendor
+communicator; the MCCL path this document is about was not exercised by it, and the six nodeids were
+not re-run through the HF harness.
+
 ---
 
 ## 1. Background and prior state
@@ -87,7 +152,7 @@ The manual suite does not yet exercise point-to-point operations, gather/scatter
 ### 1.1 Zero-copy bridging
 
 flagos tensors and CUDA tensors share the same device memory. `flagos_to_cuda_view_impl` in
-`torch_fl/csrc/module.cc` builds a tensor carrying `DispatchKey::CUDA` over the same `data_ptr`
+`csrc/bindings/module.cc` builds a tensor carrying `DispatchKey::CUDA` over the same `data_ptr`
 (holding a reference to the original flagos tensor so the memory is not freed). The communication
 backend therefore receives what is, to it, a CUDA tensor, entirely unaware of flagos.
 
@@ -107,7 +172,7 @@ backend therefore receives what is, to it, a CUDA tensor, entirely unaware of fl
 
 ### 1.3 The authoritative source for vendor detection
 
-`_patch_flaggems_codegen_config()` in `torch_fl/__init__.py` sets the `GEMS_VENDOR` environment
+`configure_vendor()` in `torch_fl/compat/flaggems/runtime.py` sets the `GEMS_VENDOR` environment
 variable to one of `nvidia` / `metax` / `ascend` at import time. The distributed layer should
 **reuse that variable directly** rather than starting a second hardware detection scheme.
 
@@ -214,6 +279,7 @@ this is the first thing to verify.
 | metax   | should be reusable | "nccl"@maca | flagos→cuda (via maca) | mccl needs measuring |
 | ascend  | **recommended primary path** | hccl (CUSTOM) | **flagos→npu missing** | either the view or native registration |
 | enflame | primary path (2026-08) | none (FlagCX only) | none needed (`direct=True`) | P2P, root-based collectives, and larger deployments remain unvalidated |
+| tsingmicro | primary path, measured on 2 devices (2026-10-15) | none (FlagCX only) | none needed (`direct=True`); FlagCX's tsmicro adaptor drives `tx_runtime` on the tensor's own `data_ptr` | `all_reduce`/`broadcast`/`all_gather`/`all_gather_into_tensor`/`reduce_scatter_tensor`/`barrier` and DDP forward/backward verified on a TX8; no multi-node or FSDP2 run |
 
 ---
 

@@ -12,39 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-from pathlib import Path
-
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+from tests.integration.skip_policy import register_skip_policy_markers
 
-pytest_plugins = ("profiler_support",)
-
-
-def _ensure_backend_config() -> None:
-    """Ensure MetaX backend config is set before importing torch_fl (if not already specified).
-
-    Only forces the hand-written mxcc config (backends_metax.conf) for the
-    legacy source-build path. In boxing mode (FLAGOS_METAX_BOXING=1) the mxcc
-    backend is NOT compiled, so we must leave the choice to torch_fl's own
-    _select_backend_config(), which picks backends_cuda.conf (pure boxing) or
-    backends_metax_flaggems.conf (FLAGOS_USE_FLAGGEMS=1). Setting metax.conf here
-    would route ops to the unregistered `metax` backend -> "backend not registered".
-    """
-    if os.environ.get("FLAGOS_BACKEND_CONFIG"):
-        return
-    if os.environ.get("FLAGOS_METAX_BOXING", "0") == "1":
-        return
-    accel = os.environ.get("ACCELERATOR", "").lower()
-    use_metax = accel in ("metax", "maca") or Path("/dev/mxcd").exists()
-    if use_metax:
-        cfg = _REPO_ROOT / "torch_fl" / "configs" / "backends_metax.conf"
-        if cfg.is_file():
-            os.environ["FLAGOS_BACKEND_CONFIG"] = str(cfg)
+pytest_plugins = ("profiler_support", "amp_support")
 
 
-_ensure_backend_config()
+def _require_flagos_device(is_available, init):
+    """Check and initialize the runtime behind the device these cases use."""
+    if not is_available():
+        raise pytest.UsageError("flagos device is not available for flagos:0.")
+    init()
+
+
+def _initialize_flagos_device():
+    """Prepare flagos:0 without letting its default device pick the outcome."""
+    import torch_fl
+
+    _require_flagos_device(torch_fl.flagos.is_available, torch_fl.flagos.init)
+
+
+# Backend config selection moved fully into torch_fl._select_backend_config(),
+# which reads the build record (the recorded accelerator + the lib/flagos_platform
+# marker) and picks backends_<platform>.conf. conftest no longer pre-empts it: a MetaX
+# wheel is boxing-only, so torch_fl already resolves backends_metax.conf, and
+# hard-coding the file here only duplicated -- and could contradict -- that.
 
 
 def pytest_addoption(parser):
@@ -68,6 +61,7 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    register_skip_policy_markers(config)
     # `main_ops` is CI's selection hook (`-m main_ops`). It was registered only in
     # tests/integration/ops/conftest.py, so tests using it directly under
     # tests/integration/ raised PytestUnknownMarkWarning -- and would hard-error
@@ -83,6 +77,27 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "ascend: requires Ascend NPU hardware")
     config.addinivalue_line("markers", "musa: requires Moore Threads MUSA hardware")
     config.addinivalue_line("markers", "gcu: requires Enflame GCU hardware")
+    config.addinivalue_line("markers", "mps: requires Apple Silicon (Metal) hardware")
+    config.addinivalue_line("markers", "tsingmicro: requires TsingMicro TX8 hardware")
+    # `dcu` is registered in ops/conftest.py too, where the per-platform skip
+    # table reads it. A DCU-only contract at the top level of tests/integration/
+    # (test_comm_native_bridge.py) needs it registered here as well: ops/conftest
+    # is loaded only when something under ops/ is collected.
+    config.addinivalue_line("markers", "dcu: requires Hygon DCU hardware")
+    config.addinivalue_line(
+        "markers",
+        "flaggems_python: requires the FlagGems Python wrapper backend",
+    )
+    # The multi-device contract files sit at the top level of tests/integration/,
+    # where nothing sweeps by default: every manifest names what it runs, so a
+    # file added there is picked up by no CI job (issue #391). They are selected
+    # by this marker instead of by filename, so one identical manifest step works
+    # on every platform and the 2+-device guard stays inside the test.
+    config.addinivalue_line(
+        "markers",
+        "multi_device: asserts a multi-device (2+ devices) contract "
+        "(select with -m multi_device)",
+    )
     config.addinivalue_line(
         "markers", "profiler: shared public torch.profiler contract"
     )
@@ -110,11 +125,25 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "profiler_metadata: requires profiler device metadata"
     )
+    config.addinivalue_line(
+        "markers",
+        "math_bits: shared contract for PyTorch's lazy Conjugate/Negative bits",
+    )
+    config.addinivalue_line("markers", "amp: shared public torch.amp contract")
+    config.addinivalue_line(
+        "markers", "amp_device: requires AMP compute on the flagos device"
+    )
+    config.addinivalue_line(
+        "markers", "amp_grad_scaler: requires the GradScaler unscale/update routes"
+    )
 
-    import torch_fl
-
-    if not torch_fl.flagos.is_available():
-        pytest.exit("flagos device is not available.")
-
-    # Initialize flagos device to ensure ACL runtime is properly set up
-    torch_fl.flagos.init()
+    # Collection runs before this hook, so this check cannot change the node-id
+    # set. A failed setup is an explicit collection error; it is never a skip.
+    try:
+        _initialize_flagos_device()
+    except pytest.UsageError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- pytest reports setup failure
+        raise pytest.UsageError(
+            f"flagos integration setup failed for flagos:0: {type(exc).__name__}: {exc}"
+        ) from exc

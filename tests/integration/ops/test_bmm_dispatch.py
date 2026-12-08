@@ -17,7 +17,7 @@ bmm dispatch tests
 
 Verifies that torch.bmm and torch.bmm.out:
   - produce correct results on flagos device
-  - C++ wrapper routes to flaggems (default) or cuda (via env override)
+  - routing follows the loaded config and supported overrides
   - dispatch log confirms the actual backend used
 
 Usage:
@@ -31,6 +31,13 @@ import sys
 import pytest
 import torch
 import torch_fl  # noqa: F401
+
+from backend_conf import (
+    _OVERRIDE_UNSERVED,
+    override_is_logged,
+    routed_backend,
+    routed_backend_or_none,
+)
 
 
 DEVICE = "flagos:0"
@@ -71,10 +78,14 @@ def _run_bmm_subprocess(
     use_out: bool = False,
     check: bool = True,
     stub_python_op: bool = False,
+    dtype: torch.dtype | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a minimal bmm call in a subprocess and return the result."""
     env = os.environ.copy()
     env.update(extra_env)
+    # Spelled in full: the probe body runs in a fresh interpreter that has
+    # imported nothing but torch_fl and torch, so a bare `float32` is a NameError.
+    operands = f"dtype=torch.{str(dtype).split('.')[-1]}, " if dtype else ""
     setup = "import torch_fl, torch; "
     if stub_python_op:
         # This test only verifies routing; avoid triggering FlagGems BMM autotuning.
@@ -85,15 +96,15 @@ def _run_bmm_subprocess(
         )
     if use_out:
         code = setup + (
-            "a = torch.randn(2,4,4,device='flagos:0'); "
-            "b = torch.randn(2,4,4,device='flagos:0'); "
-            "out = torch.empty(2,4,4,device='flagos:0'); "
+            f"a = torch.randn(2,16,16,device='flagos:0', {operands}); "
+            f"b = torch.randn(2,16,16,device='flagos:0', {operands}); "
+            "out = torch.empty(2,16,16,device='flagos:0'); "
             "torch.bmm(a, b, out=out)"
         )
     else:
         code = setup + (
-            "a = torch.randn(2,4,4,device='flagos:0'); "
-            "b = torch.randn(2,4,4,device='flagos:0'); "
+            f"a = torch.randn(2,16,16,device='flagos:0', {operands}); "
+            f"b = torch.randn(2,16,16,device='flagos:0', {operands}); "
             "torch.bmm(a, b)"
         )
     result = subprocess.run(
@@ -135,23 +146,6 @@ class TestBmmDispatch:
         ret = torch.bmm(a, b, out=out)
         assert ret.data_ptr() == out.data_ptr()
         assert out.shape == (4, 64, 32)
-
-    @pytest.mark.cuda
-    def test_bmm_matches_cuda_ref(self, cuda_ref):
-        """flagos bmm result must match CUDA reference."""
-        if cuda_ref is None:
-            pytest.skip("CUDA not available for reference")
-        a_cuda, b_cuda, ref = cuda_ref
-        a = a_cuda.to(DEVICE)
-        b = b_cuda.to(DEVICE)
-        out = torch.bmm(a, b)
-        torch.testing.assert_close(
-            out.cpu(),
-            ref.cpu(),
-            rtol=1e-3,
-            atol=1e-3,
-            msg="bmm result on flagos differs from CUDA reference",
-        )
 
     @pytest.mark.anyplatform
     def test_bmm_half(self):
@@ -254,8 +248,10 @@ class TestBmmDispatchLog:
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
         """FLAGOS_OP_bmm=flaggems_python routes bmm to flagos_python backend."""
+        if not override_is_logged("bmm", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_bmm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_bmm": "flaggems_python"},
+            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_bmm": "flaggems_python"},
             check=False,
             stub_python_op=True,
         )
@@ -266,56 +262,67 @@ class TestBmmDispatchLog:
     @pytest.mark.flaggems
     @pytest.mark.main_ops
     def test_dispatch_log_flaggems_runtime(self):
-        """With the FlagGems runtime path on, bmm routes to cuda boxing."""
-        result = _run_bmm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_USE_FLAGGEMS": "1"}
-        )
-        assert "[flagos dispatch] bmm -> cuda" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
-        )
+        """With the FlagGems runtime path available, bmm keeps the route its conf selects.
 
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        """FLAGOS_OP_bmm=cuda overrides to cuda backend."""
-        result = _run_bmm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_bmm": "cuda"}
-        )
-        assert "[flagos dispatch] bmm -> cuda" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
+        ``FLAGOS_USE_FLAGGEMS`` no longer selects a conf, so on a platform whose
+        conf keeps bmm on the vendor kernel (DCU and PPU route it to their
+        native matmul -- DCU's FlagGems bmm kernel hangs on the HCU backend,
+        FlagGems issue #6227 -- and GCU, whose matmul overloads are in its gap
+        set) the FlagGems route this case is named for does not exist and there
+        is nothing to assert. Skips instead of failing, so the case stays honest
+        on the platforms where the conf does route bmm to FlagGems.
+        """
+        if routed_backend_or_none("bmm") != "flagos_python":
+            pytest.skip("bmm does not route through FlagGems on this platform")
+        result = _run_bmm_subprocess({"FLAGOS_LOG": "dispatch"})
+        expected = routed_backend("bmm")
+        assert f"[flagos dispatch] bmm -> {expected}" in result.stderr, (
+            f"Expected {expected} dispatch log, got:\n{result.stderr}"
         )
 
     @pytest.mark.flaggems
     def test_dispatch_log_bmm_out_flaggems_runtime(self):
-        """With the FlagGems runtime path on, bmm.out routes to cuda boxing."""
-        result = _run_bmm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_USE_FLAGGEMS": "1"},
-            use_out=True,
-        )
-        assert "[flagos dispatch] bmm.out -> cuda" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
-        )
+        """With the FlagGems runtime path available, bmm.out keeps its conf route.
 
-    @pytest.mark.cuda
-    def test_dispatch_log_bmm_out_cuda_override(self):
-        """FLAGOS_OP_bmm__out=cuda overrides bmm.out to cuda."""
+        Same containment as ``test_dispatch_log_flaggems_runtime``: the conf,
+        not ``FLAGOS_USE_FLAGGEMS``, decides the route.
+        """
+        if routed_backend_or_none("bmm.out") != "flagos_python":
+            pytest.skip("bmm.out does not route through FlagGems on this platform")
         result = _run_bmm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_bmm__out": "cuda"},
+            {"FLAGOS_LOG": "dispatch"},
             use_out=True,
         )
-        assert "[flagos dispatch] bmm.out -> cuda" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
+        expected = routed_backend("bmm.out")
+        assert f"[flagos dispatch] bmm.out -> {expected}" in result.stderr, (
+            f"Expected {expected} dispatch log, got:\n{result.stderr}"
         )
 
     @pytest.mark.ascend
     def test_dispatch_log_ascend_override(self):
         """FLAGOS_OP_bmm=ascend overrides to ascend backend."""
         result = _run_bmm_subprocess(
-            {"FLAGOS_LOG_DISPATCH": "1", "FLAGOS_OP_bmm": "ascend"}
+            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_bmm": "ascend"}
         )
         assert "[flagos dispatch] bmm -> ascend" in result.stderr, (
             f"Expected ascend dispatch log, got:\n{result.stderr}"
         )
+
+
+class TestFloatBmmKeepsItsRoute:
+    """Check the configured dispatch or fallback for ordinary dtype pairs."""
+
+    @pytest.mark.main_ops
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_float_bmm_logs_the_conf_route(self, dtype):
+        route = routed_backend_or_none("bmm")
+        result = _run_bmm_subprocess({"FLAGOS_LOG": "dispatch,fallback"}, dtype=dtype)
+        expected = (
+            "[flagos cpu_fallback] aten::bmm"
+            if route is None
+            else f"[flagos dispatch] bmm -> {route}"
+        )
+        assert expected in result.stderr, result.stderr
 
 
 class TestBmmAscendDispatch:
