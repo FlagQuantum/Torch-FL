@@ -4402,14 +4402,15 @@ static TypedSourceSlot ScalarTensorFnSource("aten::scalar_tensor", "flag_gems.sc
 at::Tensor ScalarTensorKernelPython(const at::Scalar & s, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
 #if defined(USE_MACA)
   // The MetaX FlagGems backend does not lower complex pointers.
-  // Preserve the scalar factory on device by composing allocation and fill.
+  // Preserve the scalar factory on device without sending a 0-D complex
+  // pointer through the MetaX FlagGems fill kernel.
   if (dtype && (*dtype == at::kComplexFloat || *dtype == at::kComplexDouble)) {
     auto result = at::empty({}, at::TensorOptions()
         .dtype(*dtype)
         .layout(layout.value_or(at::kStrided))
         .device(TypedSourceFactoryDevice(device))
         .pinned_memory(pin_memory.value_or(false)));
-    result.fill_(s);
+    result.copy_(at::scalar_tensor(s, at::TensorOptions().dtype(*dtype)));
     return result;
   }
 #endif

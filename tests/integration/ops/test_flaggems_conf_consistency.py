@@ -295,7 +295,7 @@ class TestFlagGemsConfConsistency:
         assert "#if defined(USE_MACA)" in fragment
         assert "at::kComplexFloat" in fragment
         assert "at::kComplexDouble" in fragment
-        assert "result.fill_(s)" in fragment
+        assert "result.copy_(at::scalar_tensor(" in fragment
         assert fragment in kernel
 
     @pytest.mark.anyplatform
